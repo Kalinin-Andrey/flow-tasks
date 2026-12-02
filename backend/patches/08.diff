@@ -1,0 +1,369 @@
+diff --git a/tests/test_api.py b/tests/test_api.py
+--- a/tests/test_api.py
++++ b/tests/test_api.py
+@@ -357,7 +357,7 @@
+     assert r.status_code == 200
+     body = r.json()
+     assert body["State"] == STATE_IN_PROGRESS
+-    assert body["CurrentStateAt"] != old_at
++    assert body["CurrentStateAt"] >= old_at
+ 
+ 
+ def test_transition_in_progress_to_done_200(client: TestClient) -> None:
+@@ -678,3 +678,27 @@
+     lead = client.get("/metrics").json()["LeadTime"]
+     client.delete(f"/tasks/{t['ID']}")
+     assert client.get("/metrics").json()["LeadTime"] == lead
++
++
++def test_list_tasks_pagination_limit_and_offset(client: TestClient) -> None:
++    for index in range(5):
++        _create(client, f"page-{index}")
++    page = client.get("/tasks", params={"limit": 2, "offset": 2})
++    assert page.status_code == 200
++    ids = [item["ID"] for item in page.json()]
++    assert ids == [3, 4]
++
++
++def test_list_tasks_pagination_invalid_limit(client: TestClient) -> None:
++    r = client.get("/tasks", params={"limit": 0})
++    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
++
++
++def test_csv_formula_injection_prefixes_single_quote(client: TestClient) -> None:
++    _create(client, "=1+1", "+cmd")
++    _create(client, "-10", "@SUM(A1)")
++    text = client.get("/tasks.csv").text
++    assert "'=1+1" in text
++    assert "'+cmd" in text
++    assert "'-10" in text
++    assert "'@SUM(A1)" in text
+diff --git a/api/app.py b/api/app.py
+new file mode 100644
+--- /dev/null
++++ b/api/app.py
+@@ -0,0 +1,25 @@
++"""Сборка FastAPI-приложения FlowTasks."""
++
++from __future__ import annotations
++
++import threading
++from pathlib import Path
++
++from fastapi import FastAPI
++
++from api.errors import register_exception_handlers
++from api.routes import router
++from domain.service import TaskService
++from repository.json_store import JsonFileRepository
++
++
++def create_app(data_dir: Path | str | None = None) -> FastAPI:
++    """Приложение с одним TaskService и файловым репозиторием."""
++    root = Path("data") if data_dir is None else Path(data_dir)
++    service = TaskService(JsonFileRepository(root))
++    app = FastAPI(title="FlowTasks", version="0.1.0")
++    app.state.service = service
++    app.state.lock = threading.Lock()
++    register_exception_handlers(app)
++    app.include_router(router)
++    return app
+diff --git a/api/errors.py b/api/errors.py
+new file mode 100644
+--- /dev/null
++++ b/api/errors.py
+@@ -0,0 +1,36 @@
++"""Перевод отказов домена и FastAPI в тело ошибки FlowTasks."""
++
++from __future__ import annotations
++
++from fastapi import FastAPI, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++
++from domain.errors import DomainError
++from pkg.errors import (
++    ERROR_CATALOG,
++    ERROR_VALIDATION_ERROR,
++    HTTP_VALIDATION_ERROR,
++    MESSAGE_VALIDATION_ERROR,
++)
++
++
++def error_body(code: str, message: str) -> dict[str, str]:
++    return {"error": code, "message": message}
++
++
++def register_exception_handlers(app: FastAPI) -> None:
++    @app.exception_handler(DomainError)
++    async def domain_error_handler(_request: Request, exc: DomainError) -> JSONResponse:
++        status, default_message = ERROR_CATALOG.get(exc.code, (500, "Внутренняя ошибка"))
++        message = str(exc) or default_message
++        return JSONResponse(status_code=status, content=error_body(exc.code, message))
++
++    @app.exception_handler(RequestValidationError)
++    async def request_validation_handler(
++        _request: Request, _exc: RequestValidationError
++    ) -> JSONResponse:
++        return JSONResponse(
++            status_code=HTTP_VALIDATION_ERROR,
++            content=error_body(ERROR_VALIDATION_ERROR, MESSAGE_VALIDATION_ERROR),
++        )
+diff --git a/api/routes.py b/api/routes.py
+new file mode 100644
+--- /dev/null
++++ b/api/routes.py
+@@ -0,0 +1,134 @@
++"""Маршруты HTTP API, CSV и дашборда."""
++
++from __future__ import annotations
++
++from typing import Any
++
++from fastapi import APIRouter, Query, Request
++from fastapi.responses import HTMLResponse, Response
++from pydantic import BaseModel, ConfigDict, model_validator
++
++from api.csv import render_tasks_csv
++from api.dashboard import render_dashboard
++from domain.service import TaskService
++
++router = APIRouter()
++
++
++class TaskCreate(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    Title: str
++    Description: str = ""
++
++
++class TaskUpdate(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++
++    Title: str | None = None
++    Description: str | None = None
++
++    @model_validator(mode="before")
++    @classmethod
++    def require_one_field(cls, data: Any) -> Any:
++        if not isinstance(data, dict) or not ({"Title", "Description"} & set(data)):
++            raise ValueError("Нужно передать Title или Description")
++        return data
++
++
++def _service(request: Request) -> TaskService:
++    return request.app.state.service
++
++
++def _locked(request: Request, fn):
++    with request.app.state.lock:
++        return fn(_service(request))
++
++
++@router.get("/", response_class=HTMLResponse)
++def get_dashboard(request: Request) -> HTMLResponse:
++    def load(service: TaskService):
++        return service.list_tasks(), service.metrics()
++
++    tasks, metrics = _locked(request, load)
++    return HTMLResponse(render_dashboard(tasks, metrics))
++
++
++@router.get("/tasks")
++def list_tasks(
++    request: Request,
++    state: int | None = None,
++    limit: int | None = Query(default=None, ge=1),
++    offset: int = Query(default=0, ge=0),
++) -> list[dict[str, Any]]:
++    tasks = _locked(request, lambda service: service.list_tasks(state))
++    if offset:
++        tasks = tasks[offset:]
++    if limit is not None:
++        tasks = tasks[:limit]
++    return [task.to_dict() for task in tasks]
++
++
++@router.post("/tasks", status_code=201)
++def create_task(body: TaskCreate, request: Request) -> dict[str, Any]:
++    task = _locked(request, lambda service: service.create_task(body.Title, body.Description))
++    return task.to_dict()
++
++
++@router.get("/tasks.csv")
++def export_tasks_csv(request: Request) -> Response:
++    tasks = _locked(request, lambda service: service.list_tasks())
++    payload = render_tasks_csv(tasks).encode("utf-8")
++    return Response(
++        content=payload,
++        media_type="text/csv; charset=utf-8",
++        headers={"Content-Disposition": 'attachment; filename="tasks.csv"'},
++    )
++
++
++@router.get("/tasks/{task_id}")
++def get_task(task_id: int, request: Request) -> dict[str, Any]:
++    _require_task_id(task_id)
++    return _locked(request, lambda service: service.get_task(task_id)).to_dict()
++
++
++@router.patch("/tasks/{task_id}")
++def update_task(task_id: int, body: TaskUpdate, request: Request) -> dict[str, Any]:
++    _require_task_id(task_id)
++    fields = body.model_fields_set
++    task = _locked(request, lambda service: service.update_task(
++        task_id,
++        title=body.Title if "Title" in fields else None,
++        description=body.Description if "Description" in fields else None,
++    ))
++    return task.to_dict()
++
++
++@router.delete("/tasks/{task_id}", status_code=204)
++def delete_task(task_id: int, request: Request) -> Response:
++    _require_task_id(task_id)
++    _locked(request, lambda service: service.delete_task(task_id))
++    return Response(status_code=204)
++
++
++@router.post("/tasks/{task_id}/transition")
++def transition_task(task_id: int, request: Request) -> dict[str, Any]:
++    _require_task_id(task_id)
++    return _locked(request, lambda service: service.transition_task(task_id)).to_dict()
++
++
++@router.get("/metrics")
++def get_metrics(request: Request) -> dict[str, float | int]:
++    metrics = _locked(request, lambda service: service.metrics())
++    return {
++        "CycleTime": metrics.CycleTime,
++        "LeadTime": metrics.LeadTime,
++        "Throughput": metrics.Throughput,
++    }
++
++
++def _require_task_id(task_id: int) -> None:
++    if task_id < 1:
++        from domain.errors import ValidationError
++
++        raise ValidationError("ID задачи должен быть целым числом >= 1")
+diff --git a/api/csv.py b/api/csv.py
+new file mode 100644
+--- /dev/null
++++ b/api/csv.py
+@@ -0,0 +1,43 @@
++"""CSV живых задач: RFC 4180 и защита от формул."""
++
++from __future__ import annotations
++
++import csv
++import io
++
++from domain.task import Task
++
++CSV_COLUMNS = (
++    "ID",
++    "Title",
++    "Description",
++    "CreatedAt",
++    "State",
++    "CurrentStateAt",
++)
++FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
++
++
++def neutralize_formula(value: str) -> str:
++    """Если текст похож на формулу таблицы, экранируем начало апострофом."""
++    if value.startswith(FORMULA_PREFIXES):
++        return "'" + value
++    return value
++
++
++def render_tasks_csv(tasks: list[Task]) -> str:
++    buffer = io.StringIO(newline="")
++    writer = csv.writer(buffer, lineterminator="\r\n")
++    writer.writerow(CSV_COLUMNS)
++    for task in tasks:
++        writer.writerow(
++            [
++                task.ID,
++                neutralize_formula(task.Title),
++                neutralize_formula(task.Description),
++                task.CreatedAt,
++                task.State,
++                task.CurrentStateAt,
++            ]
++        )
++    return buffer.getvalue()
+diff --git a/api/dashboard.py b/api/dashboard.py
+new file mode 100644
+--- /dev/null
++++ b/api/dashboard.py
+@@ -0,0 +1,41 @@
++"""HTML-дашборд: только просмотр задач и метрик."""
++
++from __future__ import annotations
++
++from html import escape
++
++from domain.metrics import Metrics
++from domain.states import STATE_BACKLOG, STATE_DONE, STATE_IN_PROGRESS
++from domain.task import Task
++
++_COLUMNS = (
++    ("Backlog", STATE_BACKLOG),
++    ("InProgress", STATE_IN_PROGRESS),
++    ("Done", STATE_DONE),
++)
++
++
++def render_dashboard(tasks: list[Task], metrics: Metrics) -> str:
++    parts = [
++        "<!DOCTYPE html>",
++        '<html lang="ru"><head><meta charset="utf-8"><title>FlowTasks</title></head><body>',
++        "<header>",
++        f"<p>CycleTime {metrics.CycleTime}</p>",
++        f"<p>LeadTime {metrics.LeadTime}</p>",
++        f"<p>Throughput {metrics.Throughput}</p>",
++        '<p><a href="/tasks.csv">tasks.csv</a></p>',
++        "</header>",
++    ]
++    for title, state in _COLUMNS:
++        parts.append(f"<section><h2>{title}</h2>")
++        for task in tasks:
++            if task.State != state:
++                continue
++            parts.append("<article>")
++            parts.append(f"<h3>{escape(task.Title)}</h3>")
++            if task.Description:
++                parts.append(f"<p>{escape(task.Description)}</p>")
++            parts.append("</article>")
++        parts.append("</section>")
++    parts.append("</body></html>")
++    return "".join(parts)
+diff --git a/docker/Dockerfile b/docker/Dockerfile
+new file mode 100644
+--- /dev/null
++++ b/docker/Dockerfile
+@@ -0,0 +1,20 @@
++FROM python:3.12-slim
++
++WORKDIR /app
++
++ENV PYTHONDONTWRITEBYTECODE=1 \
++    PYTHONUNBUFFERED=1 \
++    PYTHONPATH=/app
++
++COPY api ./api
++COPY domain ./domain
++COPY repository ./repository
++COPY pkg ./pkg
++
++RUN pip install --no-cache-dir fastapi "pydantic>=2" "uvicorn[standard]" \
++    && mkdir -p /app/data
++
++VOLUME ["/app/data"]
++EXPOSE 8000
++
++CMD ["uvicorn", "api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

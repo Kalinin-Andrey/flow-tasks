@@ -1,0 +1,890 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,6 @@
++__pycache__/
++*.py[cod]
++.pytest_cache/
++.venv/
++venv/
++data/data.json
+diff --git a/README.md b/README.md
+new file mode 100644
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,282 @@
++# FlowTasks
++
++Локальный мини-канбан со статистикой потока. Приложение ведёт задачи,
++журнал их переходов и три метрики потока: Cycle Time, Lead Time и Throughput.
++Пользователей и авторизации нет: один локальный процесс, один файл данных.
++
++Этот репозиторий сейчас содержит скелет слоёв, контракт HTTP в OpenAPI и
++описание правил. Исполняемого сервера ещё нет: тесты и реализация появляются
++следующими шагами, тесты раньше кода.
++
++## Сущности
++
++### Task
++
++Задача, которая ещё не удалена.
++
++| Поле | Смысл |
++| --- | --- |
++| `ID` | Беззнаковое целое. Назначает система, с 1, монотонно, без повторного использования. Клиент не задаёт и не меняет его. |
++| `Title` | Заголовок. Обязателен. Перед проверкой обрезаются пробелы по краям; пустая строка недопустима. |
++| `Description` | Описание. Необязательно, пустая строка допустима. Пробелы по краям обрезаются, отсутствие поля при создании равно `""`. |
++| `CreatedAt` | Момент создания, ISO-8601 в UTC с суффиксом `Z`. Ставит система, клиент не меняет. |
++| `State` | Текущее состояние: целое `1`, `2` или `3`. Клиент не записывает его напрямую. |
++| `CurrentStateAt` | Момент перехода в текущее состояние, ISO-8601 UTC (`Z`). При создании равен `CreatedAt`. Меняется только при переводе состояния, не при правке текста и не при удалении. |
++
++Состояния:
++
++| Константа | Значение | Колонка дашборда |
++| --- | --- | --- |
++| `State_Backlog` | 1 | Backlog |
++| `State_InProgress` | 2 | InProgress |
++| `State_Done` | 3 | Done |
++
++`0` не является состоянием задачи. Ноль встречается только в журнале Event.
++
++### Переходы
++
++```mermaid
++stateDiagram-v2
++    [*] --> Backlog: создание
++    Backlog --> InProgress: перевод
++    InProgress --> Done: перевод
++```
++
++Других переходов нет. Нельзя вернуться назад, перескочить через состояние
++или сдвинуть задачу, которая уже в Done. Создание всегда даёт Backlog и
++ничего другого.
++
++Перевод — отдельная операция, не правка задачи. Клиент не передаёт целевое
++состояние: сервер берёт единственный допустимый следующий статус.
++Недопустимый перевод, в том числе из Done, отвечает `409` и кодом
++`invalid_transition`.
++
++Удалить можно задачу в любом состоянии. Удаление не есть смена `State` на
++другое значение задачи; задача исчезает из хранилища задач, а в журнал
++пишется событие с `StateTo = 0`.
++
++### Event
++
++Append-only журнал. Записи не редактируются и не удаляются, в том числе
++после удаления задачи.
++
++| Поле | Смысл |
++| --- | --- |
++| `TaskID` | `ID` задачи. |
++| `StateFrom` | Состояние до события. `0`, если предыдущего состояния не было (создание). |
++| `StateTo` | Состояние после события. `0` означает удаление и не является `State` задачи. |
++| `T` | Время события, ISO-8601 UTC (`Z`). |
++
++Когда пишется событие:
++
++| Операция | `StateFrom` | `StateTo` | `T` |
++| --- | --- | --- | --- |
++| Создание | `0` | `1` (Backlog) | `CreatedAt` |
++| Перевод | фактическое состояние до | фактическое состояние после | `CurrentStateAt` уже после перехода |
++| Удаление | `State` в момент удаления | `0` | момент удаления |
++| Правка Title или Description | событие не пишется | | |
++
++Текущее состояние задачи — проекция журнала: последнее событие этой задачи
++с `StateTo != 0`. Поля `State` и `CurrentStateAt` обязаны совпадать с этой
++проекцией. Метрики читают журнал, а не «живые» поля задачи в обход него.
++
++## Что делает система
++
++Создание. Тело запроса содержит `Title` и, при необходимости, `Description`.
++`State` становится Backlog, оба времени — текущий момент UTC, пишется событие
++создания.
++
++Чтение одной задачи. Удалённая и никогда не существовавшая задача
++неотличимы снаружи: `404`, код `not_found`.
++
++Список. Без фильтра — все неудалённые задачи. Query-параметр `state`
++(`1`, `2` или `3`) оставляет один статус. Порядок — по возрастанию `ID`.
++Нечисло, ноль или значение вне `1..3` — `422`, код `validation_error`.
++
++Правка. Меняются только `Title` и `Description`. `ID`, `State`, `CreatedAt`
++и `CurrentStateAt` через правку не меняются, событие не пишется. Нужно передать
++хотя бы одно из двух полей. Непустой после trim `Title` обязателен, если поле
++передано. Неизвестные поля, пустой объект и пустой `Title` — `422`.
++
++Удаление. Задача убирается из списка задач, её события остаются, дописывается
++событие удаления. Повторное удаление и удаление неизвестного `ID` — `404`.
++
++Перевод в следующее состояние. Условия и эффект описаны выше. Успех обновляет
++`State` и `CurrentStateAt` и дописывает событие перехода.
++
++Метрики. Считаются по всему журналу, включая события уже удалённых задач.
++
++- **Cycle Time** — среднее арифметическое длительностей InProgress → Done.
++  Длительность одной задачи: `T` события перехода в Done минус `T` события
++  перехода в InProgress той же задачи. В среднее входят только задачи, у
++  которых есть оба события. Если таких задач нет, значение `0`.
++- **Lead Time** — среднее арифметическое длительностей от создания до Done.
++  Длительность: `T` перехода в Done минус `T` события создания
++  (`StateFrom = 0`, `StateTo = Backlog`) той же задачи. Если завершённых
++  задач нет, значение `0`.
++- **Throughput** — сколько задач перешли в Done за последние 7 суток.
++  Окно скользящее: от текущего момента UTC назад на 7 × 24 часа.
++  Считаются события с `StateTo = Done`, у которых
++  `now - 7 суток <= T <= now`. Это целое число задач.
++
++Cycle Time и Lead Time — секунды, JSON-число (дробная часть возможна).
++Календарная неделя не используется, только интервал в 7 суток.
++
++У задачи в корректном журнале не больше одного входа в InProgress и одного
++входа в Done. Пара для среднего берётся по этим событиям.
++
++Экспорт CSV. Выгружаются только текущие, неудалённые задачи. Журнал и метрики
++в файл не попадают.
++
++- `Content-Type`: `text/csv; charset=utf-8`
++- кодировка UTF-8 без BOM, разделитель записей CRLF, перевод строки после
++  последней записи, в том числе когда задач нет
++- первая строка — заголовок ровно
++  `ID,Title,Description,CreatedAt,State,CurrentStateAt`
++- даты — ISO-8601 UTC с `Z`, `State` — число `1`, `2` или `3`
++- экранирование по RFC 4180: поле в кавычках, если в нём есть запятая,
++  кавычка, CR или LF; кавычка внутри удваивается
++- `Content-Disposition: attachment; filename="tasks.csv"`
++
++Дашборд. Одна HTML-страница, `GET /`. Мутаций на ней нет.
++
++- сверху — Cycle Time, Lead Time, Throughput и ссылка на тот же CSV, что
++  отдаёт API
++- ниже — три колонки в порядке Backlog, InProgress, Done
++- в колонке — карточки задач этого статуса: `Title` и, если описание
++  непустое, `Description`
++- цифры и карточки совпадают с текущим хранилищем и с ответами API
++
++## Ошибки API
++
++Успешные ответы описаны в OpenAPI. Ошибка — JSON:
++
++```json
++{"error": "validation_error", "message": "Title обязателен"}
++```
++
++| HTTP | `error` | Когда |
++| --- | --- | --- |
++| 404 | `not_found` | Задача не найдена или уже удалена |
++| 409 | `invalid_transition` | Переход не из списка допустимых, включая задачу в Done |
++| 422 | `validation_error` | Некорректное тело или query, в том числе пустой `Title` |
++
++Других кодов предметных ошибок нет. Константы кода, статуса и сообщения
++по умолчанию лежат в `pkg/errors.py`. Текст `message` можно сузить, код — нет.
++
++## Хранение
++
++Файл `./data/data.json`. После каждого изменения он перезаписывается целиком.
++При старте приложение читает его. Если файла нет, списки Task и Event пусты,
++следующий `ID` равен 1.
++
++Форма файла:
++
++```json
++{
++  "next_id": 2,
++  "tasks": [],
++  "events": [
++    {
++      "TaskID": 1,
++      "StateFrom": 0,
++      "StateTo": 1,
++      "T": "2026-11-09T16:48:00Z"
++    }
++  ]
++}
++```
++
++- `tasks` — только неудалённые задачи, поля как в API
++- `events` — полный журнал в порядке записи
++- `next_id` — следующий `ID` для создания; больше любого `ID` в `tasks` и
++  любого `TaskID` в `events`
++
++`data/data.json` в репозиторий не коммитится.
++
++Имена полей в JSON API, в CSV-заголовке и в файле данных совпадают:
++`ID`, `Title`, `Description`, `CreatedAt`, `State`, `CurrentStateAt`.
++У метрик отдельные имена: `CycleTime`, `LeadTime`, `Throughput`.
++
++Пример задачи:
++
++```json
++{
++  "ID": 1,
++  "Title": "Настроить репозиторий",
++  "Description": "",
++  "CreatedAt": "2026-11-09T16:48:00Z",
++  "State": 1,
++  "CurrentStateAt": "2026-11-09T16:48:00Z"
++}
++```
++
++## HTTP
++
++Базовый URL локального сервера: `http://localhost:8000`.
++Полная схема: [`doc/openapi.yaml`](doc/openapi.yaml).
++
++| Метод | Путь | Назначение |
++| --- | --- | --- |
++| `GET` | `/` | HTML-дашборд |
++| `POST` | `/tasks` | Создать задачу |
++| `GET` | `/tasks` | Список, необязательный `?state=` |
++| `GET` | `/tasks/{taskId}` | Одна задача |
++| `PATCH` | `/tasks/{taskId}` | Изменить Title и Description |
++| `DELETE` | `/tasks/{taskId}` | Удалить задачу |
++| `POST` | `/tasks/{taskId}/transition` | Перевести в следующее состояние |
++| `GET` | `/metrics` | Cycle Time, Lead Time, Throughput |
++| `GET` | `/tasks.csv` | CSV текущих задач |
++
++Создание отвечает `201` и телом задачи. Чтение, правка, перевод и метрики —
++`200`. Удаление — `204` без тела. Перевод не принимает тело: следующий статус
++определяет домен.
++
++## Архитектура
++
++Зависимости идут снаружи внутрь. Домен не знает про HTTP и про файл.
++
++```text
++api  -->  domain  <--  repository
++ |            |            |
++ +--------> pkg.errors <---+
++```
++
++`repository` зависит от доменных типов и от формата файла, не от FastAPI.
++`pkg` — общие константы без ввода-вывода и без фреймворка. Коды ошибок
++может видеть любой слой; подставлять HTTP-статус имеет право только `api`.
++
++Событийность: смена состояния и удаление делаются записью Event. Проекция
++задачи и метрики не обновляют журнал «задним числом» и не выводят длительности
++из полей Task, минуя события.
++
++Разработка через тесты: правила переходов, формулы метрик и контракт API
++(CRUD и три кода ошибок) сначала фиксируются тестами в `tests/`, затем
++появляется реализация.
++
++## Каталоги
++
++```text
++api/            HTTP, CSV, HTML
++domain/         Task, Event, переходы, метрики
++repository/     чтение и полная перезапись data.json
++pkg/errors.py   коды not_found, invalid_transition, validation_error
++tests/          pytest
++doc/openapi.yaml
++data/           рабочий data.json (создаётся приложением)
++```
++
++Корень репозитория стоит на `PYTHONPATH` (`pythonpath` в `pyproject.toml`),
++поэтому импорты имеют вид `domain`, `api`, `repository`, `pkg`.
++
++## Стек и запуск
++
++- Python 3.12 (нижняя граница образа и интерпретатора — 3.12.0, ветка 3.12)
++- FastAPI, Pydantic v2, uvicorn — последние версии на момент установки,
++  без закрепления устаревших номеров
++- pytest и httpx — для тестов API
++
++Зависимости объявлены в `pyproject.toml`. Приложение рассчитано на локальный
++Docker-контейнер с пробросом порта 8000 и каталога `./data`, чтобы
++`data.json` пережил пересоздание контейнера. Образ и точка входа появятся
++вместе с реализацией сервера; в этом скелете процесс ещё не запускается.
+diff --git a/api/__init__.py b/api/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/api/__init__.py
+@@ -0,0 +1,9 @@
++"""HTTP-слой FlowTasks: JSON API, CSV и HTML-дашборд.
++
++Здесь живут маршруты, проверка формы запроса и перевод отказов в
++коды pkg.errors. Правила переходов и формулы метрик остаются в domain.
++Чтение и запись data.json остаются в repository.
++
++Страница дашборда только показывает данные. Создавать, менять, переводить
++и удалять задачи с неё нельзя — для этого есть API.
++"""
+diff --git a/data/.gitkeep b/data/.gitkeep
+new file mode 100644
+--- /dev/null
++++ b/data/.gitkeep
+@@ -0,0 +1,1 @@
++# Каталог данных. Приложение создаёт data.json само; файл в репозиторий не входит.
+diff --git a/doc/openapi.yaml b/doc/openapi.yaml
+new file mode 100644
+--- /dev/null
++++ b/doc/openapi.yaml
+@@ -0,0 +1,425 @@
++openapi: 3.1.0
++info:
++  title: FlowTasks
++  version: 0.1.0
++  summary: Локальный мини-канбан со статистикой потока.
++  description: |
++    HTTP API и одна HTML-страница. Пользователей и авторизации нет.
++
++    Задача создаётся в Backlog. Дальше допустимы только переходы
++    Backlog → InProgress и InProgress → Done. Целевое состояние клиент
++    не выбирает. Удаление пишет событие журнала и убирает задачу из списка;
++    повторное чтение и удаление дают 404.
++
++    Метрики считаются по журналу событий, включая события удалённых задач.
++    CSV содержит только живые задачи.
++
++    Поля задачи в JSON совпадают с заголовком CSV:
++    ID, Title, Description, CreatedAt, State, CurrentStateAt.
++    Время — ISO-8601 UTC с суффиксом Z.
++servers:
++  - url: http://localhost:8000
++    description: Локальный контейнер
++tags:
++  - name: tasks
++    description: Задачи, которые ещё не удалены
++  - name: metrics
++    description: Метрики потока по журналу событий
++  - name: export
++    description: Выгрузка живых задач
++  - name: dashboard
++    description: Страница просмотра без изменений данных
++paths:
++  /:
++    get:
++      tags: [dashboard]
++      operationId: getDashboard
++      summary: HTML-дашборд
++      description: |
++        Одна страница. Создавать, править, переводить и удалять задачи
++        на ней нельзя.
++
++        Сверху показаны Cycle Time, Lead Time и Throughput — те же значения,
++        что у GET /metrics, — и ссылка на GET /tasks.csv.
++        Ниже три колонки по порядку статусов: Backlog, InProgress, Done.
++        В колонке карточки задач этого статуса: Title и, если Description
++        непустой, Description. Набор карточек совпадает с GET /tasks.
++      responses:
++        "200":
++          description: Страница дашборда
++          content:
++            text/html:
++              schema:
++                type: string
++  /tasks:
++    get:
++      tags: [tasks]
++      operationId: listTasks
++      summary: Список задач
++      description: |
++        Без параметра state возвращает все неудалённые задачи.
++        С параметром — только задачи этого состояния.
++        Порядок — по возрастанию ID. Удалённые задачи в список не входят.
++      parameters:
++        - $ref: "#/components/parameters/StateQuery"
++      responses:
++        "200":
++          description: Список задач, возможно пустой
++          content:
++            application/json:
++              schema:
++                type: array
++                items:
++                  $ref: "#/components/schemas/Task"
++              example: []
++        "422":
++          $ref: "#/components/responses/ValidationError"
++    post:
++      tags: [tasks]
++      operationId: createTask
++      summary: Создать задачу
++      description: |
++        Принимает Title и необязательный Description.
++        State становится Backlog (1). CreatedAt и CurrentStateAt равны
++        текущему моменту UTC. ID назначает система.
++        В журнал пишется событие StateFrom = 0, StateTo = 1, T = CreatedAt.
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: "#/components/schemas/TaskCreate"
++            example:
++              Title: Настроить репозиторий
++              Description: Скелет слоёв и OpenAPI
++      responses:
++        "201":
++          description: Созданная задача
++          content:
++            application/json:
++              schema:
++                $ref: "#/components/schemas/Task"
++              example:
++                ID: 1
++                Title: Настроить репозиторий
++                Description: Скелет слоёв и OpenAPI
++                CreatedAt: "2026-11-09T16:48:00Z"
++                State: 1
++                CurrentStateAt: "2026-11-09T16:48:00Z"
++        "422":
++          $ref: "#/components/responses/ValidationError"
++  /tasks/{taskId}:
++    parameters:
++      - $ref: "#/components/parameters/TaskId"
++    get:
++      tags: [tasks]
++      operationId: getTask
++      summary: Одна задача
++      description: Удалённая задача не возвращается.
++      responses:
++        "200":
++          description: Задача
++          content:
++            application/json:
++              schema:
++                $ref: "#/components/schemas/Task"
++        "404":
++          $ref: "#/components/responses/NotFound"
++        "422":
++          $ref: "#/components/responses/ValidationError"
++    patch:
++      tags: [tasks]
++      operationId: updateTask
++      summary: Изменить заголовок и описание
++      description: |
++        Меняются только переданные Title и Description.
++        ID, State, CreatedAt и CurrentStateAt не меняются.
++        Событие журнала не пишется.
++        Нужно хотя бы одно поле. Title, если передан, после trim должен быть непустым.
++      requestBody:
++        required: true
++        content:
++          application/json:
++            schema:
++              $ref: "#/components/schemas/TaskUpdate"
++            examples:
++              titleOnly:
++                value:
++                  Title: Уточнённый заголовок
++              descriptionOnly:
++                value:
++                  Description: ""
++      responses:
++        "200":
++          description: Задача после правки текста
++          content:
++            application/json:
++              schema:
++                $ref: "#/components/schemas/Task"
++        "404":
++          $ref: "#/components/responses/NotFound"
++        "422":
++          $ref: "#/components/responses/ValidationError"
++    delete:
++      tags: [tasks]
++      operationId: deleteTask
++      summary: Удалить задачу
++      description: |
++        Убирает задачу из хранилища задач. События этой задачи остаются.
++        Дописывается событие StateFrom = State на момент удаления, StateTo = 0.
++        Повторное удаление того же ID — 404.
++      responses:
++        "204":
++          description: Задача удалена, тела нет
++        "404":
++          $ref: "#/components/responses/NotFound"
++        "422":
++          $ref: "#/components/responses/ValidationError"
++  /tasks/{taskId}/transition:
++    parameters:
++      - $ref: "#/components/parameters/TaskId"
++    post:
++      tags: [tasks]
++      operationId: transitionTask
++      summary: Перевести задачу в следующее состояние
++      description: |
++        Тела нет. Допустимы только Backlog → InProgress и InProgress → Done.
++        При успехе State и CurrentStateAt обновляются, в журнал пишется
++        событие фактического перехода, T равен новому CurrentStateAt.
++        Задача в Done и любой иной переход дают 409 invalid_transition.
++      responses:
++        "200":
++          description: Задача в новом состоянии
++          content:
++            application/json:
++              schema:
++                $ref: "#/components/schemas/Task"
++              example:
++                ID: 1
++                Title: Настроить репозиторий
++                Description: ""
++                CreatedAt: "2026-11-09T16:48:00Z"
++                State: 2
++                CurrentStateAt: "2026-11-09T17:00:00Z"
++        "404":
++          $ref: "#/components/responses/NotFound"
++        "409":
++          $ref: "#/components/responses/InvalidTransition"
++        "422":
++          $ref: "#/components/responses/ValidationError"
++  /metrics:
++    get:
++      tags: [metrics]
++      operationId: getMetrics
++      summary: Метрики потока
++      description: |
++        Считаются по журналу событий, в том числе по удалённым задачам.
++
++        CycleTime — среднее арифметическое секунд между переходом в
++        InProgress и переходом в Done той же задачи. Учитываются только
++        задачи, у которых есть оба события. Иначе 0.
++
++        LeadTime — среднее арифметическое секунд между событием создания
++        (StateFrom = 0, StateTo = Backlog) и переходом в Done той же задачи.
++        Если завершённых задач нет — 0.
++
++        Throughput — число событий перехода в Done за скользящие 7 суток
++        назад от текущего момента UTC включительно (T >= now - 7 суток
++        и T <= now).
++      responses:
++        "200":
++          description: Три метрики
++          content:
++            application/json:
++              schema:
++                $ref: "#/components/schemas/Metrics"
++              examples:
++                empty:
++                  value:
++                    CycleTime: 0
++                    LeadTime: 0
++                    Throughput: 0
++                sample:
++                  value:
++                    CycleTime: 3600.5
++                    LeadTime: 86400
++                    Throughput: 2
++  /tasks.csv:
++    get:
++      tags: [export]
++      operationId: exportTasksCsv
++      summary: CSV живых задач
++      description: |
++        Те же неудалённые задачи, что GET /tasks без фильтра, в порядке
++        возрастания ID. Журнал и метрики не выгружаются.
++        Content-Type: text/csv; charset=utf-8.
++        Кодировка UTF-8 без BOM, записи разделены CRLF, после последней
++        записи тоже есть перевод строки. Если задач нет, в теле только
++        строка заголовка.
++        Поля с запятой, кавычкой или переводом строки экранируются по RFC 4180.
++      responses:
++        "200":
++          description: Файл задач
++          headers:
++            Content-Disposition:
++              description: Предлагаемое имя файла
++              schema:
++                type: string
++                const: 'attachment; filename="tasks.csv"'
++          content:
++            text/csv:
++              schema:
++                type: string
++                description: |
++                  Заголовок:
++                  ID,Title,Description,CreatedAt,State,CurrentStateAt
++              example: |
++                ID,Title,Description,CreatedAt,State,CurrentStateAt
++                1,Настроить репозиторий,,2026-11-09T16:48:00Z,1,2026-11-09T16:48:00Z
++components:
++  parameters:
++    TaskId:
++      name: taskId
++      in: path
++      required: true
++      description: ID задачи, целое >= 1. Нечисло и значение < 1 — 422.
++      schema:
++        type: integer
++        minimum: 1
++    StateQuery:
++      name: state
++      in: query
++      required: false
++      description: |
++        Фильтр по State. Допустимы только 1 (Backlog), 2 (InProgress)
++        и 3 (Done). Иное значение — 422.
++      schema:
++        type: integer
++        enum: [1, 2, 3]
++  schemas:
++    State:
++      type: integer
++      enum: [1, 2, 3]
++      description: |
++        1 — Backlog, 2 — InProgress, 3 — Done.
++        0 состоянием задачи не является.
++    Task:
++      type: object
++      additionalProperties: false
++      required: [ID, Title, Description, CreatedAt, State, CurrentStateAt]
++      properties:
++        ID:
++          type: integer
++          minimum: 1
++        Title:
++          type: string
++          minLength: 1
++          description: Уже после trim, непустой.
++        Description:
++          type: string
++          description: Может быть пустой строкой.
++        CreatedAt:
++          $ref: "#/components/schemas/Timestamp"
++        State:
++          $ref: "#/components/schemas/State"
++        CurrentStateAt:
++          $ref: "#/components/schemas/Timestamp"
++    TaskCreate:
++      type: object
++      additionalProperties: false
++      required: [Title]
++      properties:
++        Title:
++          type: string
++          minLength: 1
++          description: |
++            Обязателен. Сервер обрезает пробелы по краям и затем отвергает
++            пустую строку с 422 validation_error.
++        Description:
++          type: string
++          description: |
++            Необязателен. Если поля нет, сохраняется пустая строка.
++            Пробелы по краям обрезаются. null недопустим.
++    TaskUpdate:
++      type: object
++      additionalProperties: false
++      minProperties: 1
++      description: |
++        Хотя бы одно из полей. Непереданное поле не меняется.
++        Неизвестные поля и пустой объект — 422.
++      properties:
++        Title:
++          type: string
++          minLength: 1
++          description: Если передан, после trim должен быть непустым.
++        Description:
++          type: string
++          description: Если передан, заменяет описание, в том числе на пустую строку.
++    Timestamp:
++      type: string
++      format: date-time
++      description: ISO-8601 UTC, каноническая запись с суффиксом Z.
++      examples: ["2026-11-09T16:48:00Z"]
++    Metrics:
++      type: object
++      additionalProperties: false
++      required: [CycleTime, LeadTime, Throughput]
++      properties:
++        CycleTime:
++          type: number
++          minimum: 0
++          description: Среднее число секунд InProgress → Done, иначе 0.
++        LeadTime:
++          type: number
++          minimum: 0
++          description: Среднее число секунд от создания до Done, иначе 0.
++        Throughput:
++          type: integer
++          minimum: 0
++          description: Число переходов в Done за последние 7 суток.
++    Error:
++      type: object
++      additionalProperties: false
++      required: [error, message]
++      properties:
++        error:
++          type: string
++          enum: [not_found, invalid_transition, validation_error]
++        message:
++          type: string
++          minLength: 1
++          description: Человекочитаемая деталь. Код error при этом не меняется.
++  responses:
++    NotFound:
++      description: Задача не найдена или уже удалена
++      content:
++        application/json:
++          schema:
++            $ref: "#/components/schemas/Error"
++          example:
++            error: not_found
++            message: Задача не найдена
++    InvalidTransition:
++      description: Переход состояния недопустим
++      content:
++        application/json:
++          schema:
++            $ref: "#/components/schemas/Error"
++          example:
++            error: invalid_transition
++            message: Недопустимый переход состояния
++    ValidationError:
++      description: Некорректное тело, путь или query
++      content:
++        application/json:
++          schema:
++            $ref: "#/components/schemas/Error"
++          examples:
++            emptyTitle:
++              value:
++                error: validation_error
++                message: Title обязателен
++            badState:
++              value:
++                error: validation_error
++                message: Недопустимое значение state
+diff --git a/domain/__init__.py b/domain/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/domain/__init__.py
+@@ -0,0 +1,10 @@
++"""Домен FlowTasks: Task, Event, допустимые переходы, метрики потока.
++
++Чистый слой. Ему запрещено импортировать FastAPI, Pydantic-схемы HTTP
++и читать или писать ./data/data.json. Вход и выход домена — объекты
++и значения Python, без знания о файле и о статус-кодах HTTP.
++
++Изменение состояния и удаление выражаются записью Event. Cycle Time,
++Lead Time и Throughput считаются по журналу Event, а не по текущим
++полям живых Task в обход журнала.
++"""
+diff --git a/pkg/__init__.py b/pkg/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/pkg/__init__.py
+@@ -0,0 +1,31 @@
++"""Локальные библиотеки и константы, общие для слоёв FlowTasks.
++
++Здесь нет FastAPI и нет доступа к диску. Слой не содержит бизнес-правил
++переходов и расчёта метрик.
++"""
++
++from pkg.errors import (
++    ERROR_CATALOG,
++    ERROR_INVALID_TRANSITION,
++    ERROR_NOT_FOUND,
++    ERROR_VALIDATION_ERROR,
++    HTTP_INVALID_TRANSITION,
++    HTTP_NOT_FOUND,
++    HTTP_VALIDATION_ERROR,
++    MESSAGE_INVALID_TRANSITION,
++    MESSAGE_NOT_FOUND,
++    MESSAGE_VALIDATION_ERROR,
++)
++
++__all__ = [
++    "ERROR_CATALOG",
++    "ERROR_INVALID_TRANSITION",
++    "ERROR_NOT_FOUND",
++    "ERROR_VALIDATION_ERROR",
++    "HTTP_INVALID_TRANSITION",
++    "HTTP_NOT_FOUND",
++    "HTTP_VALIDATION_ERROR",
++    "MESSAGE_INVALID_TRANSITION",
++    "MESSAGE_NOT_FOUND",
++    "MESSAGE_VALIDATION_ERROR",
++]
+diff --git a/pkg/errors.py b/pkg/errors.py
+new file mode 100644
+--- /dev/null
++++ b/pkg/errors.py
+@@ -0,0 +1,37 @@
++"""Константы стандартных ошибок FlowTasks.
++
++Тело ошибки API — один JSON-объект:
++
++    {"error": "<code>", "message": "<человекочитаемо>"}
++
++`error` — машинный код из этого модуля. `message` — текст для человека;
++слой api может уточнить его, не меняя код (например, почему не прошёл Title).
++
++Домен не зависит от FastAPI. Если слою domain нужно назвать отказ, он
++использует строковые коды ERROR_*. Соответствие коду HTTP применяет только api.
++"""
++
++ERROR_NOT_FOUND = "not_found"
++ERROR_INVALID_TRANSITION = "invalid_transition"
++ERROR_VALIDATION_ERROR = "validation_error"
++
++HTTP_NOT_FOUND = 404
++HTTP_INVALID_TRANSITION = 409
++HTTP_VALIDATION_ERROR = 422
++
++MESSAGE_NOT_FOUND = "Задача не найдена"
++MESSAGE_INVALID_TRANSITION = "Недопустимый переход состояния"
++MESSAGE_VALIDATION_ERROR = "Ошибка валидации входных данных"
++
++# Код ошибки -> (HTTP-статус, сообщение по умолчанию).
++ERROR_CATALOG: dict[str, tuple[int, str]] = {
++    ERROR_NOT_FOUND: (HTTP_NOT_FOUND, MESSAGE_NOT_FOUND),
++    ERROR_INVALID_TRANSITION: (
++        HTTP_INVALID_TRANSITION,
++        MESSAGE_INVALID_TRANSITION,
++    ),
++    ERROR_VALIDATION_ERROR: (
++        HTTP_VALIDATION_ERROR,
++        MESSAGE_VALIDATION_ERROR,
++    ),
++}
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,21 @@
++[project]
++name = "flowtasks"
++version = "0.1.0"
++description = "Локальный мини-канбан FlowTasks со статистикой потока"
++readme = "README.md"
++requires-python = ">=3.12,<3.13"
++dependencies = [
++    "fastapi",
++    "pydantic>=2",
++    "uvicorn[standard]",
++]
++
++[project.optional-dependencies]
++dev = [
++    "httpx",
++    "pytest",
++]
++
++[tool.pytest.ini_options]
++testpaths = ["tests"]
++pythonpath = ["."]
+diff --git a/repository/__init__.py b/repository/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/repository/__init__.py
+@@ -0,0 +1,8 @@
++"""Хранение FlowTasks: список Task и полный журнал Event.
++
++Единственное постоянное хранилище — файл ./data/data.json. После любого
++изменения файл перезаписывается целиком. Если файла нет, хранилище пустое.
++
++Слой не решает, какой переход допустим, и не считает метрики.
++Он сохраняет задачи и дописывает события, которые ему передал домен.
++"""
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/tests/__init__.py
+@@ -0,0 +1,5 @@
++"""Каталог тестов pytest.
++
++Порядок разработки: сначала тесты доменных переходов, метрик и
++контракта API (включая коды ошибок), затем реализация.
++"""

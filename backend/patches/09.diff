@@ -1,0 +1,825 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1 @@
++* text=auto eol=lf
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -90,12 +90,12 @@
+ 
+ Список. Без фильтра — все неудалённые задачи. Query-параметр `state`
+ (`1`, `2` или `3`) оставляет один статус. Порядок — по возрастанию `ID`.
+-Нечисло, ноль или значение вне `1..3` — `422`, код `validation_error`.
++Нечисло, ноль или значение вне `1..3` — `400`, код `invalid_state`.
+ 
+ Правка. Меняются только `Title` и `Description`. `ID`, `State`, `CreatedAt`
+ и `CurrentStateAt` через правку не меняются, событие не пишется. Нужно передать
+ хотя бы одно из двух полей. Непустой после trim `Title` обязателен, если поле
+-передано. Неизвестные поля, пустой объект и пустой `Title` — `422`.
++передано. Неизвестные поля, пустой объект и пустой `Title` — `400`, коды `invalid_body` и `invalid_title`.
+ 
+ Удаление. Задача убирается из списка задач, её события остаются, дописывается
+ событие удаления. Повторное удаление и удаление неизвестного `ID` — `404`.
+@@ -151,14 +151,14 @@
+ Успешные ответы описаны в OpenAPI. Ошибка — JSON:
+ 
+ ```json
+-{"error": "validation_error", "message": "Title обязателен"}
++{"error": "invalid_title", "message": "Title обязателен"}
+ ```
+ 
+ | HTTP | `error` | Когда |
+ | --- | --- | --- |
+ | 404 | `not_found` | Задача не найдена или уже удалена |
+ | 409 | `invalid_transition` | Переход не из списка допустимых, включая задачу в Done |
+-| 422 | `validation_error` | Некорректное тело или query, в том числе пустой `Title` |
++| 400 | `invalid_*` | Некорректное тело, путь или query (`invalid_title`, `invalid_body`, `invalid_state`, `invalid_task_id`, `invalid_query`, …) |
+ 
+ Других кодов предметных ошибок нет. Константы кода, статуса и сообщения
+ по умолчанию лежат в `pkg/errors.py`. Текст `message` можно сузить, код — нет.
+@@ -224,6 +224,8 @@
+ | `PATCH` | `/tasks/{taskId}` | Изменить Title и Description |
+ | `DELETE` | `/tasks/{taskId}` | Удалить задачу |
+ | `POST` | `/tasks/{taskId}/transition` | Перевести в следующее состояние |
++| `POST` | `/start/{taskId}` | То же, что один шаг transition (обёртка) |
++| `POST` | `/complete/{taskId}` | То же, что один шаг transition (обёртка) |
+ | `GET` | `/metrics`, `/stats` | Cycle Time, Lead Time, Throughput (`/stats` — тот же ответ, что `/metrics`) |
+ | `GET` | `/tasks.csv` | CSV текущих задач |
+ 
+@@ -232,9 +234,9 @@
+ определяет домен.
+ 
+ Ошибка — JSON `{"error", "message"}`. Коды: `not_found` (404),
+-`invalid_transition` (409), `validation_error` (422), `storage_error` (500).
++`invalid_transition` (409), `invalid_*` (400), `storage_error` (500).
+ Текст `message` уточняет причину, код при этом не меняется. `limit` меньше 1
+-и `offset` меньше 0 — тоже `validation_error`.
++и `offset` меньше 0 — тоже `invalid_query` (400).
+ 
+ `GET /tasks` без `limit` и `offset` возвращает весь отфильтрованный список.
+ С ними список сначала сдвигается на `offset`, затем обрезается до `limit`.
+@@ -266,7 +268,7 @@
+ api/            HTTP, CSV, HTML
+ domain/         Task, Event, переходы, метрики
+ repository/     чтение и полная перезапись data.json
+-pkg/errors.py   коды not_found, invalid_transition, validation_error
++pkg/errors.py   коды not_found, invalid_transition, invalid_*
+ tests/          pytest, только test_*.py
+ doc/            openapi.yaml и планы в testing/
+ data/           рабочий data.json (создаётся приложением)
+diff --git a/api/errors.py b/api/errors.py
+--- a/api/errors.py
++++ b/api/errors.py
+@@ -9,11 +9,16 @@
+ from domain.errors import DomainError
+ from pkg.errors import (
+     ERROR_CATALOG,
++    ERROR_INVALID_BODY,
++    ERROR_INVALID_INPUT,
++    ERROR_INVALID_QUERY,
++    ERROR_INVALID_STATE,
++    ERROR_INVALID_TASK_ID,
++    ERROR_INVALID_TITLE,
+     ERROR_STORAGE,
+-    ERROR_VALIDATION_ERROR,
+-    HTTP_VALIDATION_ERROR,
++    HTTP_BAD_REQUEST,
++    MESSAGE_INVALID_INPUT,
+     MESSAGE_STORAGE,
+-    MESSAGE_VALIDATION_ERROR,
+ )
+ from repository.exceptions import StorageError
+ 
+@@ -23,10 +28,10 @@
+ 
+ 
+ def validation_message(exc: RequestValidationError) -> str:
+-    """Короткий текст для 422. Код ошибки остаётся validation_error."""
++    """Короткий текст для 400. Код выбирает validation_error_code."""
+     errors = exc.errors()
+     if not errors:
+-        return MESSAGE_VALIDATION_ERROR
++        return MESSAGE_INVALID_INPUT
+     first = errors[0]
+     loc = [part for part in first.get("loc", ()) if part not in {"body", "query", "path"}]
+     field = str(loc[-1]) if loc else ""
+@@ -42,7 +47,32 @@
+     text = str(first.get("msg", "")).strip()
+     if text.lower().startswith("value error, "):
+         text = text.split(", ", 1)[1]
+-    return text or MESSAGE_VALIDATION_ERROR
++    return text or MESSAGE_INVALID_INPUT
++
++
++def validation_error_code(exc: RequestValidationError) -> str:
++    """Машинный код invalid_* по первой ошибке FastAPI/Pydantic."""
++    errors = exc.errors()
++    if not errors:
++        return ERROR_INVALID_INPUT
++    first = errors[0]
++    loc = tuple(first.get("loc", ()))
++    nodes = [part for part in loc if part not in {"body", "query", "path"}]
++    field = str(nodes[-1]) if nodes else ""
++    kind = str(first.get("type", ""))
++    if "task_id" in loc or field == "task_id":
++        return ERROR_INVALID_TASK_ID
++    if field == "Title":
++        return ERROR_INVALID_TITLE
++    if field == "state":
++        return ERROR_INVALID_STATE
++    if field in {"limit", "offset"}:
++        return ERROR_INVALID_QUERY
++    if kind in {"json_invalid", "extra_forbidden"}:
++        return ERROR_INVALID_BODY
++    if kind in {"missing", "model_attributes_type", "value_error"} and loc == ("body",):
++        return ERROR_INVALID_BODY
++    return ERROR_INVALID_INPUT
+ 
+ 
+ def register_exception_handlers(app: FastAPI) -> None:
+@@ -57,8 +87,8 @@
+         _request: Request, exc: RequestValidationError
+     ) -> JSONResponse:
+         return JSONResponse(
+-            status_code=HTTP_VALIDATION_ERROR,
+-            content=error_body(ERROR_VALIDATION_ERROR, validation_message(exc)),
++            status_code=HTTP_BAD_REQUEST,
++            content=error_body(validation_error_code(exc), validation_message(exc)),
+         )
+ 
+     @app.exception_handler(StorageError)
+diff --git a/api/routes.py b/api/routes.py
+--- a/api/routes.py
++++ b/api/routes.py
+@@ -113,6 +113,14 @@
+ 
+ 
+ 
++@router.post("/start/{task_id}")
++def start_task(task_id: int, request: Request) -> dict[str, Any]:
++    return transition_task(task_id, request)
++
++@router.post("/complete/{task_id}")
++def complete_task(task_id: int, request: Request) -> dict[str, Any]:
++    return transition_task(task_id, request)
++
+ @router.get("/metrics")
+ @router.get("/stats")
+ def get_metrics(request: Request) -> dict[str, float | int]:
+@@ -126,4 +134,6 @@
+ 
+ def _require_task_id(task_id: int) -> None:
+     if task_id < 1:
+-        raise ValidationError("ID задачи должен быть целым числом >= 1")
++        raise ValidationError(
++            "ID задачи должен быть целым числом >= 1", code="invalid_task_id"
++        )
+diff --git a/doc/openapi.yaml b/doc/openapi.yaml
+--- a/doc/openapi.yaml
++++ b/doc/openapi.yaml
+@@ -76,7 +76,7 @@
+                 items:
+                   $ref: "#/components/schemas/Task"
+               example: []
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+     post:
+       tags: [tasks]
+@@ -110,7 +110,7 @@
+                 CreatedAt: "2026-11-09T16:48:00.000Z"
+                 State: 1
+                 CurrentStateAt: "2026-11-09T16:48:00.000Z"
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+   /tasks/{taskId}:
+     parameters:
+@@ -129,7 +129,7 @@
+                 $ref: "#/components/schemas/Task"
+         "404":
+           $ref: "#/components/responses/NotFound"
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+     patch:
+       tags: [tasks]
+@@ -162,7 +162,7 @@
+                 $ref: "#/components/schemas/Task"
+         "404":
+           $ref: "#/components/responses/NotFound"
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+     delete:
+       tags: [tasks]
+@@ -177,7 +177,7 @@
+           description: Задача удалена, тела нет
+         "404":
+           $ref: "#/components/responses/NotFound"
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+   /tasks/{taskId}/transition:
+     parameters:
+@@ -209,7 +209,7 @@
+           $ref: "#/components/responses/NotFound"
+         "409":
+           $ref: "#/components/responses/InvalidTransition"
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+   /start/{taskId}:
+     parameters:
+@@ -232,7 +232,7 @@
+           $ref: "#/components/responses/NotFound"
+         "409":
+           $ref: "#/components/responses/InvalidTransition"
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+   /complete/{taskId}:
+     parameters:
+@@ -255,7 +255,7 @@
+           $ref: "#/components/responses/NotFound"
+         "409":
+           $ref: "#/components/responses/InvalidTransition"
+-        "422":
++        "400":
+           $ref: "#/components/responses/ValidationError"
+   /metrics:
+     get:
+@@ -358,7 +358,7 @@
+       name: taskId
+       in: path
+       required: true
+-      description: ID задачи, целое >= 1. Нечисло и значение < 1 — 422task_id.
++      description: ID задачи, целое >= 1. Нечисло и значение < 1 — 400, код invalid_task_id.
+       schema:
+         type: integer
+         minimum: 1
+@@ -478,7 +478,7 @@
+       properties:
+         error:
+           type: string
+-          enum: [not_found, invalid_transition, validation_error, storage_error]
++          enum: [not_found, invalid_transition, invalid_title, invalid_state, invalid_task_id, invalid_query, invalid_body, invalid_input, storage_error]
+         message:
+           type: string
+           minLength: 1
+@@ -503,7 +503,7 @@
+             error: invalid_transition
+             message: Недопустимый переход состояния
+     ValidationError:
+-      description: Некорректное тело, путь или query (HTTP 422*)
++      description: Некорректное тело, путь или query (HTTP 400, код invalid_*)
+       content:
+         application/json:
+           schema:
+@@ -511,11 +511,11 @@
+           examples:
+             emptyTitle:
+               value:
+-                error: validation_error
++                error: invalid_title
+                 message: Title обязателен
+             badState:
+               value:
+-                error: validation_error
++                error: invalid_state
+                 message: Недопустимое значение state
+     StorageError:
+       description: Хранилище не прочитано, не записано или lock не получен
+diff --git a/doc/testing/api.md b/doc/testing/api.md
+--- a/doc/testing/api.md
++++ b/doc/testing/api.md
+@@ -34,10 +34,10 @@
+ | `test_create_task_returns_201_and_body` | 201 и тело задачи |
+ | `test_create_task_backlog_state_and_timestamps` | Backlog, метки времени с миллисекундами |
+ | `test_create_with_description_optional` | Описание необязательно |
+-| `test_create_invalid_empty_title_422_validation_error` | Пустой Title — 422 `validation_error` |
+-| `test_create_whitespace_title_422` | Пробельный Title — 422 |
+-| `test_create_unknown_field_422` | Лишнее поле — 422 |
+-| `test_create_invalid_json_422` | Не JSON — 422 |
++| `test_create_invalid_empty_title_400_invalid_title` | Пустой Title — 400 `invalid_title` |
++| `test_create_whitespace_title_400` | Пробельный Title — 400 `invalid_title` |
++| `test_create_unknown_field_400` | Лишнее поле — 400 `invalid_body` |
++| `test_create_invalid_json_400` | Не JSON — 400 `invalid_body` |
+ 
+ ## GET /tasks
+ 
+@@ -46,10 +46,10 @@
+ | `test_list_tasks_empty_200_array` | Пустое хранилище — `[]` |
+ | `test_list_tasks_all_sorted_by_id` | Порядок по ID |
+ | `test_list_tasks_filter_state_1_2_3` | Фильтр `state` 1, 2 и 3 |
+-| `test_list_tasks_filter_invalid_state_422` | Иной `state` — 422 |
++| `test_list_tasks_filter_invalid_state_400` | Иной `state` — 400 `invalid_state` |
+ | `test_list_excludes_deleted_tasks` | Удалённые не попадают в список |
+ | `test_list_tasks_pagination_limit_and_offset` | `limit` и `offset` режут уже отсортированный список |
+-| `test_list_tasks_pagination_invalid_limit` | `limit` меньше 1 — 422 |
++| `test_list_tasks_pagination_invalid_limit` | `limit` меньше 1 — 400 `invalid_query` |
+ 
+ ## GET /tasks/{taskId}
+ 
+@@ -58,8 +58,8 @@
+ | `test_get_task_returns_200` | Существующая задача — 200 |
+ | `test_get_task_not_found_404` | Нет задачи — 404 `not_found` |
+ | `test_get_deleted_task_404` | Удалённая — 404 |
+-| `test_get_task_invalid_id_non_integer_422` | Нечисло в пути — 422 |
+-| `test_get_task_id_zero_422` | ID 0 — 422 |
++| `test_get_task_invalid_id_non_integer_400` | Нечисло в пути — 400 `invalid_task_id` |
++| `test_get_task_id_zero_400` | ID 0 — 400 `invalid_task_id` |
+ 
+ ## PATCH /tasks/{taskId}
+ 
+@@ -68,9 +68,9 @@
+ | `test_update_title_only_200_state_unchanged` | Меняется заголовок, состояние нет |
+ | `test_update_description_only` | Меняется только описание |
+ | `test_update_both_fields` | Меняются оба поля |
+-| `test_update_empty_body_422` | Пустое тело — 422 |
+-| `test_update_unknown_fields_422` | Лишнее поле — 422 |
+-| `test_update_empty_title_422` | Пустой Title — 422 |
++| `test_update_empty_body_400` | Пустое тело — 400 `invalid_body` |
++| `test_update_unknown_fields_400` | Лишнее поле — 400 `invalid_body` |
++| `test_update_empty_title_400` | Пустой Title — 400 `invalid_title` |
+ | `test_update_not_found_404` | Нет задачи — 404 |
+ | `test_update_does_not_change_state_or_timestamps` | Состояние и метки времени те же |
+ 
+@@ -82,7 +82,7 @@
+ | `test_delete_then_get_404` | После удаления чтение — 404 |
+ | `test_delete_twice_404` | Повтор — 404 |
+ | `test_delete_not_found_404` | Нет задачи — 404 |
+-| `test_delete_invalid_task_id_422` | Неверный ID — 422 |
++| `test_delete_invalid_task_id_400` | Неверный ID — 400 `invalid_task_id` |
+ 
+ ## POST /tasks/{taskId}/transition
+ 
+@@ -93,8 +93,16 @@
+ | `test_transition_from_done_409_invalid_transition` | Из Done — 409 `invalid_transition` |
+ | `test_transition_from_done_idempotent_no_task_or_metrics_change` | Повтор transition в Done — 409, задача и метрики без изменений |
+ | `test_transition_missing_task_404` | Нет задачи — 404 |
+-| `test_transition_with_body_ignored_or_422` | Тело запроса не выбирает целевое состояние |
++| `test_transition_with_body_ignored_or_400` | Тело запроса не выбирает целевое состояние |
+ | `test_transition_updates_current_state_at` | `CurrentStateAt` не раньше прежнего |
++
++## POST /start/{taskId}, POST /complete/{taskId}
++
++| Тест | Ожидание |
++| --- | --- |
++| `test_start_backlog_to_in_progress_200` | Backlog → InProgress через `/start` |
++| `test_complete_in_progress_to_done_200` | InProgress → Done через `/complete` |
++| `test_start_from_done_409` | Повторный `/start` из Done — 409 `invalid_transition` |
+ 
+ ## GET /metrics
+ 
+@@ -127,7 +135,7 @@
+ | `test_error_body_always_has_error_and_message_keys` | В ошибке ровно два ключа |
+ | `test_not_found_http_404_error_code` | 404 и `not_found` |
+ | `test_invalid_transition_http_409_error_code` | 409 и `invalid_transition` |
+-| `test_validation_http_422_error_code` | 422 и `validation_error` |
++| `test_validation_http_400_invalid_title_error_code` | 400 и `invalid_title` |
+ | `test_created_task_visible_in_list_and_get` | Созданная задача видна в списке и по ID |
+ | `test_full_pipeline_create_transition_transition_done` | Создание и два перехода приводят в Done |
+ | `test_update_not_visible_in_metrics_events_unchanged` | Правка текста не меняет метрики |
+@@ -150,7 +158,7 @@
+ | Тест | Ожидание |
+ | --- | --- |
+ | `test_wrong_http_method_405_where_applicable` | Неподдерживаемый метод — 405 |
+-| `test_unsupported_media_type_on_post_patch` | Не JSON на запись — 415 или 422 |
++| `test_unsupported_media_type_on_post_patch` | Не JSON на запись — 415 или 400 |
+ | `test_oversized_payload_handling` | Большое тело не даёт 500 |
+ | `test_path_traversal_not_applicable_to_task_id` | `..` в пути не читает посторонний файл |
+ | `test_openapi_status_codes_match_implementation` | Коды ответа совпадают со спецификацией |
+diff --git a/doc/testing/domain.md b/doc/testing/domain.md
+--- a/doc/testing/domain.md
++++ b/doc/testing/domain.md
+@@ -41,17 +41,17 @@
+ 
+ | Тест | Ожидание |
+ | --- | --- |
+-| `test_create_blank_title_raises_validation` | Пустой Title — `validation_error` |
+-| `test_create_whitespace_title_raises_validation` | Title из пробелов — `validation_error` |
+-| `test_update_without_fields_raises_validation` | Правка без полей — `validation_error` |
+-| `test_update_blank_title_raises_validation` | Пустой Title при правке — `validation_error` |
++| `test_create_blank_title_raises_validation` | Пустой Title — `ValidationError`, код `invalid_title` |
++| `test_create_whitespace_title_raises_validation` | Title из пробелов — `invalid_title` |
++| `test_update_without_fields_raises_validation` | Правка без полей — `invalid_body` |
++| `test_update_blank_title_raises_validation` | Пустой Title при правке — `invalid_title` |
+ | `test_get_missing_task_raises_not_found` | Нет задачи — `not_found` |
+ | `test_get_deleted_task_raises_not_found` | Удалённая задача — `not_found` |
+ | `test_delete_missing_raises_not_found` | Удаление отсутствующей — `not_found` |
+ | `test_delete_twice_raises_not_found` | Повторное удаление — `not_found` |
+ | `test_transition_from_done_raises_invalid_transition` | Переход из Done — `invalid_transition` |
+-| `test_list_tasks_rejects_state_outside_1_2_3` | Фильтр вне 1, 2, 3 — `validation_error` |
+-| `test_error_codes_are_not_found_invalid_transition_validation_error` | Коды ошибок именно эти три строки |
++| `test_list_tasks_rejects_state_outside_1_2_3` | Фильтр вне 1, 2, 3 — `invalid_state` |
++| `test_error_codes_are_not_found_invalid_transition_invalid_input` | Коды: `not_found`, `invalid_transition`, `invalid_input` |
+ 
+ ## Инварианты
+ 
+diff --git a/domain/errors.py b/domain/errors.py
+--- a/domain/errors.py
++++ b/domain/errors.py
+@@ -20,7 +20,14 @@
+ 
+ 
+ class ValidationError(DomainError):
+-    code = "validation_error"
++    code = "invalid_input"
+ 
+-    def __init__(self, message: str = "Ошибка валидации входных данных") -> None:
++    def __init__(
++        self,
++        message: str = "Ошибка валидации входных данных",
++        *,
++        code: str | None = None,
++    ) -> None:
+         super().__init__(message)
++        if code is not None:
++            self.code = code
+diff --git a/domain/service.py b/domain/service.py
+--- a/domain/service.py
++++ b/domain/service.py
+@@ -32,12 +32,12 @@
+ 
+ def validate_title(title: str) -> None:
+     if title == "":
+-        raise ValidationError("Title обязателен")
++        raise ValidationError("Title обязателен", code="invalid_title")
+ 
+ 
+ def validate_state_filter(state: int | None) -> None:
+     if state is not None and state not in (STATE_BACKLOG, STATE_IN_PROGRESS, STATE_DONE):
+-        raise ValidationError("Недопустимое значение state")
++        raise ValidationError("Недопустимое значение state", code="invalid_state")
+ 
+ 
+ class TaskService:
+@@ -104,7 +104,9 @@
+         description: str | None = None,
+     ) -> Task:
+         if title is None and description is None:
+-            raise ValidationError("Нужно передать Title или Description")
++            raise ValidationError(
++                "Нужно передать Title или Description", code="invalid_body"
++            )
+         clean_title = None if title is None else normalize_title(title)
+         if clean_title is not None:
+             validate_title(clean_title)
+diff --git a/pkg/__init__.py b/pkg/__init__.py
+--- a/pkg/__init__.py
++++ b/pkg/__init__.py
+@@ -6,26 +6,42 @@
+ 
+ from pkg.errors import (
+     ERROR_CATALOG,
++    ERROR_INVALID_BODY,
++    ERROR_INVALID_INPUT,
++    ERROR_INVALID_QUERY,
++    ERROR_INVALID_STATE,
++    ERROR_INVALID_TASK_ID,
++    ERROR_INVALID_TITLE,
+     ERROR_INVALID_TRANSITION,
+     ERROR_NOT_FOUND,
+-    ERROR_VALIDATION_ERROR,
++    ERROR_STORAGE,
++    HTTP_BAD_REQUEST,
+     HTTP_INVALID_TRANSITION,
+     HTTP_NOT_FOUND,
+-    HTTP_VALIDATION_ERROR,
++    HTTP_STORAGE,
++    MESSAGE_INVALID_INPUT,
+     MESSAGE_INVALID_TRANSITION,
+     MESSAGE_NOT_FOUND,
+-    MESSAGE_VALIDATION_ERROR,
++    MESSAGE_STORAGE,
+ )
+ 
+ __all__ = [
+     "ERROR_CATALOG",
++    "ERROR_INVALID_BODY",
++    "ERROR_INVALID_INPUT",
++    "ERROR_INVALID_QUERY",
++    "ERROR_INVALID_STATE",
++    "ERROR_INVALID_TASK_ID",
++    "ERROR_INVALID_TITLE",
+     "ERROR_INVALID_TRANSITION",
+     "ERROR_NOT_FOUND",
+-    "ERROR_VALIDATION_ERROR",
++    "ERROR_STORAGE",
++    "HTTP_BAD_REQUEST",
+     "HTTP_INVALID_TRANSITION",
+     "HTTP_NOT_FOUND",
+-    "HTTP_VALIDATION_ERROR",
++    "HTTP_STORAGE",
++    "MESSAGE_INVALID_INPUT",
+     "MESSAGE_INVALID_TRANSITION",
+     "MESSAGE_NOT_FOUND",
+-    "MESSAGE_VALIDATION_ERROR",
++    "MESSAGE_STORAGE",
+ ]
+diff --git a/pkg/errors.py b/pkg/errors.py
+--- a/pkg/errors.py
++++ b/pkg/errors.py
+@@ -13,17 +13,22 @@
+ 
+ ERROR_NOT_FOUND = "not_found"
+ ERROR_INVALID_TRANSITION = "invalid_transition"
+-ERROR_VALIDATION_ERROR = "validation_error"
++ERROR_INVALID_TITLE = "invalid_title"
++ERROR_INVALID_STATE = "invalid_state"
++ERROR_INVALID_TASK_ID = "invalid_task_id"
++ERROR_INVALID_QUERY = "invalid_query"
++ERROR_INVALID_BODY = "invalid_body"
++ERROR_INVALID_INPUT = "invalid_input"
+ ERROR_STORAGE = "storage_error"
+ 
+ HTTP_NOT_FOUND = 404
+ HTTP_INVALID_TRANSITION = 409
+-HTTP_VALIDATION_ERROR = 422
++HTTP_BAD_REQUEST = 400
+ HTTP_STORAGE = 500
+ 
+ MESSAGE_NOT_FOUND = "Задача не найдена"
+ MESSAGE_INVALID_TRANSITION = "Недопустимый переход состояния"
+-MESSAGE_VALIDATION_ERROR = "Ошибка валидации входных данных"
++MESSAGE_INVALID_INPUT = "Ошибка валидации входных данных"
+ MESSAGE_STORAGE = "Ошибка хранилища"
+ 
+ # Код ошибки -> (HTTP-статус, сообщение по умолчанию).
+@@ -33,9 +38,14 @@
+         HTTP_INVALID_TRANSITION,
+         MESSAGE_INVALID_TRANSITION,
+     ),
+-    ERROR_VALIDATION_ERROR: (
+-        HTTP_VALIDATION_ERROR,
+-        MESSAGE_VALIDATION_ERROR,
++    ERROR_INVALID_TITLE: (HTTP_BAD_REQUEST, "Title обязателен"),
++    ERROR_INVALID_STATE: (HTTP_BAD_REQUEST, "Недопустимое значение state"),
++    ERROR_INVALID_TASK_ID: (
++        HTTP_BAD_REQUEST,
++        "ID задачи должен быть целым числом >= 1",
+     ),
++    ERROR_INVALID_QUERY: (HTTP_BAD_REQUEST, MESSAGE_INVALID_INPUT),
++    ERROR_INVALID_BODY: (HTTP_BAD_REQUEST, MESSAGE_INVALID_INPUT),
++    ERROR_INVALID_INPUT: (HTTP_BAD_REQUEST, MESSAGE_INVALID_INPUT),
+     ERROR_STORAGE: (HTTP_STORAGE, MESSAGE_STORAGE),
+ }
+diff --git a/promts/promt-01.md b/promts/promt-01.md
+--- a/promts/promt-01.md
++++ b/promts/promt-01.md
+@@ -86,8 +86,8 @@
+ Коды HTTP:
+ - 404 — задача не найдена или уже удалена (error: not_found);
+ - 409 — невалидный переход состояния (error: invalid_transition);
+-- 422 — ошибка валидации входных данных (error: validation_error), в том числе пустой Title.
+-Прочие штатные ошибки валидации тела/query — 422 в том же формате.
++- 400 — ошибка валидации входных данных (error: invalid_*), в том числе пустой Title (invalid_title).
++Прочие штатные ошибки валидации тела/query — 400 в том же формате.
+ 
+ ##Стэк: Python 3.12.0, FastAPI, Pydantic v2, pytest
+ Кроме языка, версии библиотек берём последние.
+diff --git a/promts/promt-04.md b/promts/promt-04.md
+--- a/promts/promt-04.md
++++ b/promts/promt-04.md
+@@ -40,7 +40,7 @@
+ 
+ `fn` имеет вид `(tasks, events, next_id) -> (tasks, events, next_id)`.
+ Доменные ошибки (`NotFoundError`, `InvalidTransitionError`, `ValidationError`)
+-несут код `not_found`, `invalid_transition` или `validation_error`. Слой `api`
++несут код `not_found`, `invalid_transition` или `invalid_*`. Слой `api`
+ переводит их в HTTP. Время команд — ISO-8601 UTC с суффиксом `Z`; по умолчанию
+ его даёт часы сервиса, в тестах часы подменяются.
+ 
+diff --git a/tests/test_api.py b/tests/test_api.py
+--- a/tests/test_api.py
++++ b/tests/test_api.py
+@@ -13,9 +13,13 @@
+ from api.app import create_app
+ from domain.states import STATE_BACKLOG, STATE_DONE, STATE_IN_PROGRESS
+ from pkg.errors import (
++    ERROR_INVALID_BODY,
++    ERROR_INVALID_QUERY,
++    ERROR_INVALID_STATE,
++    ERROR_INVALID_TASK_ID,
++    ERROR_INVALID_TITLE,
+     ERROR_INVALID_TRANSITION,
+     ERROR_NOT_FOUND,
+-    ERROR_VALIDATION_ERROR,
+ )
+ 
+ TASK_JSON_KEYS = frozenset(
+@@ -143,28 +147,28 @@
+     assert without["Description"] == ""
+ 
+ 
+-def test_create_invalid_empty_title_422_validation_error(client: TestClient) -> None:
++def test_create_invalid_empty_title_400_invalid_title(client: TestClient) -> None:
+     r = client.post("/tasks", json={"Title": ""})
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
+-
+-
+-def test_create_whitespace_title_422(client: TestClient) -> None:
++    assert_error_json(r, 400, ERROR_INVALID_TITLE)
++
++
++def test_create_whitespace_title_400(client: TestClient) -> None:
+     r = client.post("/tasks", json={"Title": "   \t"})
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
+-
+-
+-def test_create_unknown_field_422(client: TestClient) -> None:
++    assert_error_json(r, 400, ERROR_INVALID_TITLE)
++
++
++def test_create_unknown_field_400(client: TestClient) -> None:
+     r = client.post("/tasks", json={"Title": "Ok", "Extra": 1})
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
+-
+-
+-def test_create_invalid_json_422(client: TestClient) -> None:
++    assert_error_json(r, 400, ERROR_INVALID_BODY)
++
++
++def test_create_invalid_json_400(client: TestClient) -> None:
+     r = client.post(
+         "/tasks",
+         content=b"not-json",
+         headers={"content-type": "application/json"},
+     )
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
++    assert_error_json(r, 400, ERROR_INVALID_BODY)
+ 
+ 
+ # =============================================================================
+@@ -200,9 +204,9 @@
+     )
+ 
+ 
+-def test_list_tasks_filter_invalid_state_422(client: TestClient) -> None:
++def test_list_tasks_filter_invalid_state_400(client: TestClient) -> None:
+     r = client.get("/tasks", params={"state": 99})
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
++    assert_error_json(r, 400, ERROR_INVALID_STATE)
+ 
+ 
+ def test_list_excludes_deleted_tasks(client: TestClient) -> None:
+@@ -235,14 +239,14 @@
+     assert_error_json(r, 404, ERROR_NOT_FOUND)
+ 
+ 
+-def test_get_task_invalid_id_non_integer_422(client: TestClient) -> None:
++def test_get_task_invalid_id_non_integer_400(client: TestClient) -> None:
+     r = client.get("/tasks/abc")
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
+-
+-
+-def test_get_task_id_zero_422(client: TestClient) -> None:
++    assert_error_json(r, 400, ERROR_INVALID_TASK_ID)
++
++
++def test_get_task_id_zero_400(client: TestClient) -> None:
+     r = client.get("/tasks/0")
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
++    assert_error_json(r, 400, ERROR_INVALID_TASK_ID)
+ 
+ 
+ # =============================================================================
+@@ -278,22 +282,22 @@
+     assert body["Description"] == "d2"
+ 
+ 
+-def test_update_empty_body_422(client: TestClient) -> None:
++def test_update_empty_body_400(client: TestClient) -> None:
+     t = _create(client, "t")
+     r = client.patch(f"/tasks/{t['ID']}", json={})
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
+-
+-
+-def test_update_unknown_fields_422(client: TestClient) -> None:
++    assert_error_json(r, 400, ERROR_INVALID_BODY)
++
++
++def test_update_unknown_fields_400(client: TestClient) -> None:
+     t = _create(client, "t")
+     r = client.patch(f"/tasks/{t['ID']}", json={"Title": "ok", "Extra": True})
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
+-
+-
+-def test_update_empty_title_422(client: TestClient) -> None:
++    assert_error_json(r, 400, ERROR_INVALID_BODY)
++
++
++def test_update_empty_title_400(client: TestClient) -> None:
+     t = _create(client, "t")
+     r = client.patch(f"/tasks/{t['ID']}", json={"Title": "  "})
+-    assert_error_json(r, 422, ERROR_VALIDATION_ERROR)
++    assert_error_json(r, 400, ERROR_INVALID_TITLE)
+ 
+ 
+ def test_update_not_found_404(client: TestClient) -> None:
+@@ -341,8 +345,8 @@
+     assert_error_json(client.delete("/tasks/999"), 404, ERROR_NOT_FOUND)
+ 
+ 
+-def test_delete_invalid_task_id_422(client: TestClient) -> None:
+-    assert_error_json(client.delete("/tasks/0"), 422, ERROR_VALIDATION_ERROR)
++def test_delete_invalid_task_id_400(client: TestClient) -> None:
++    assert_error_json(client.delete("/tasks/0"), 400, ERROR_INVALID_TASK_ID)
+ 
+ 
+ # =============================================================================
+@@ -397,10 +401,10 @@
+     assert_error_json(r, 404, ERROR_NOT_FOUND)
+ 
+ 
+-def test_transition_with_body_ignored_or_422(client: TestClient) -> None:
++def test_transition_with_body_ignored_or_400(client: TestClient) -> None:
+     t = _create(client, "flow")
+     r = client.post(f"/tasks/{t['ID']}/transition", json={"ignored": True})
+-    assert r.status_code in (200, 422)
++    assert r.status_code in (200, 400)
+ 
+ 
+ def test_transition_updates_current_state_at(client: TestClient) -> None:
+@@ -408,6 +412,33 @@
+     before = t["CurrentStateAt"]
+     body = client.post(f"/tasks/{t['ID']}/transition").json()
+     assert body["CurrentStateAt"] >= before
++
++
++# =============================================================================
++# POST /start/{taskId}, POST /complete/{taskId}
++# =============================================================================
++
++
++def test_start_backlog_to_in_progress_200(client: TestClient) -> None:
++    t = _create(client, "start")
++    r = client.post(f"/start/{t['ID']}")
++    assert r.status_code == 200
++    assert r.json()["State"] == STATE_IN_PROGRESS
++
++
++def test_complete_in_progress_to_done_200(client: TestClient) -> None:
++    t = _create(client, "complete")
++    client.post(f"/start/{t['ID']}")
++    r = client.post(f"/complete/{t['ID']}")
++    assert r.status_code == 200
++    assert r.json()["State"] == STATE_DONE
++
++
++def test_start_from_done_409(client: TestClient) -> None:
++    t = _create(client, "done")
++    client.post(f"/start/{t['ID']}")
++    client.post(f"/complete/{t['ID']}")
++    assert_error_json(client.post(f"/start/{t['ID']}"), 409, ERROR_INVALID_TRANSITION)
+ 
+ 
+ # =============================================================================
+@@ -529,8 +560,8 @@
+     )
+ 
+ 
+-def test_validation_http_422_error_code(client: TestClient) -> None:
+-    assert_error_json(client.post("/tasks", json={"Title": ""}), 422, ERROR_VALIDATION_ERROR)
++def test_validation_http_400_invalid_title_error_code(client: TestClient) -> None:
++    assert_error_json(client.post("/tasks", json={"Title": ""}), 400, ERROR_INVALID_TITLE)
+ 
+ 
+ def test_created_task_visible_in_list_and_get(client: TestClient) -> None:
+@@ -643,7 +674,7 @@
+         content="Title=plain",
+         headers={"content-type": "text/plain"},
+     )
+-    assert r.status_code in (415, 422)
++    assert r.status_code in (415, 400)
+ 
+ 
+ def test_oversized_payload_handling(client: TestClient) -> None:
+@@ -654,7 +685,7 @@
+ 
+ def test_path_traversal_not_applicable_to_task_id(client: TestClient) -> None:
+     r = client.get("/tasks/../tasks")
+-    assert r.status_code in (404, 422, 307, 200)
++    assert r.status_code in (404, 400, 307, 200)
+ 
+ 
+ def test_openapi_status_codes_match_implementation(client: TestClient) -> None:
+diff --git a/tests/test_domain.py b/tests/test_domain.py
+--- a/tests/test_domain.py
++++ b/tests/test_domain.py
+@@ -252,10 +252,10 @@
+         svc.list_tasks(state=9)
+ 
+ 
+-def test_error_codes_are_not_found_invalid_transition_validation_error() -> None:
++def test_error_codes_are_not_found_invalid_transition_invalid_input() -> None:
+     assert NotFoundError().code == "not_found"
+     assert InvalidTransitionError().code == "invalid_transition"
+-    assert ValidationError().code == "validation_error"
++    assert ValidationError().code == "invalid_input"
+ 
+ 
+ def test_update_does_not_append_event(svc: TaskService, repo: FakeRepository) -> None:

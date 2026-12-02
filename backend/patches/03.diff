@@ -1,0 +1,643 @@
+diff --git a/domain/__init__.py b/domain/__init__.py
+--- a/domain/__init__.py
++++ b/domain/__init__.py
+@@ -8,3 +8,14 @@
+ Lead Time и Throughput считаются по журналу Event, а не по текущим
+ полям живых Task в обход журнала.
+ """
++
++from domain.repository import TaskRepository
++from domain.snapshot import Event, Snapshot, Task, empty_snapshot
++
++__all__ = [
++    "Event",
++    "Snapshot",
++    "Task",
++    "TaskRepository",
++    "empty_snapshot",
++]
+diff --git a/domain/repository.py b/domain/repository.py
+new file mode 100644
+--- /dev/null
++++ b/domain/repository.py
+@@ -0,0 +1,29 @@
++"""Контракт (порт) слоя repository для домена и API."""
++
++from __future__ import annotations
++
++from collections.abc import Callable
++from typing import Protocol, runtime_checkable
++
++from domain.snapshot import Snapshot
++
++
++@runtime_checkable
++class TaskRepository(Protocol):
++    """Персистентность снимка {next_id, tasks, events}.
++
++    Реализация отвечает за lock, атомарную запись и bootstrap на диске.
++    Домен передаёт уже согласованные изменения через `update_fn`.
++    """
++
++    def load_initial(self) -> Snapshot:
++        """Старт приложения: bootstrap data.json, пустое состояние при отсутствии."""
++
++    def read_current(self) -> Snapshot:
++        """Чтение актуального снимка без блокировки на запись."""
++
++    def mutate(self, update_fn: Callable[[Snapshot], Snapshot]) -> Snapshot:
++        """Read-modify-write под lock с перечитыванием при конфликте."""
++
++    def save_snapshot(self, snapshot: Snapshot) -> Snapshot:
++        """Полная запись переданного снимка тем же путём, что mutate."""
+diff --git a/domain/snapshot.py b/domain/snapshot.py
+new file mode 100644
+--- /dev/null
++++ b/domain/snapshot.py
+@@ -0,0 +1,96 @@
++"""Доменные типы снимка хранилища Task и Event."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from datetime import UTC, datetime
++from typing import Any
++
++
++@dataclass(frozen=True, slots=True)
++class Task:
++    ID: int
++    Title: str
++    Description: str
++    CreatedAt: str
++    State: int
++    CurrentStateAt: str
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "ID": self.ID,
++            "Title": self.Title,
++            "Description": self.Description,
++            "CreatedAt": self.CreatedAt,
++            "State": self.State,
++            "CurrentStateAt": self.CurrentStateAt,
++        }
++
++    @classmethod
++    def from_dict(cls, data: dict[str, Any]) -> Task:
++        return cls(
++            ID=int(data["ID"]),
++            Title=str(data["Title"]),
++            Description=str(data["Description"]),
++            CreatedAt=str(data["CreatedAt"]),
++            State=int(data["State"]),
++            CurrentStateAt=str(data["CurrentStateAt"]),
++        )
++
++
++@dataclass(frozen=True, slots=True)
++class Event:
++    TaskID: int
++    StateFrom: int
++    StateTo: int
++    T: str
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "TaskID": self.TaskID,
++            "StateFrom": self.StateFrom,
++            "StateTo": self.StateTo,
++            "T": self.T,
++        }
++
++    @classmethod
++    def from_dict(cls, data: dict[str, Any]) -> Event:
++        return cls(
++            TaskID=int(data["TaskID"]),
++            StateFrom=int(data["StateFrom"]),
++            StateTo=int(data["StateTo"]),
++            T=str(data["T"]),
++        )
++
++
++@dataclass(slots=True)
++class Snapshot:
++    version: str
++    next_id: int
++    tasks: list[Task] = field(default_factory=list)
++    events: list[Event] = field(default_factory=list)
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "version": self.version,
++            "next_id": self.next_id,
++            "tasks": [task.to_dict() for task in self.tasks],
++            "events": [event.to_dict() for event in self.events],
++        }
++
++    @classmethod
++    def from_dict(cls, data: dict[str, Any]) -> Snapshot:
++        return cls(
++            version=str(data["version"]),
++            next_id=int(data["next_id"]),
++            tasks=[Task.from_dict(item) for item in data["tasks"]],
++            events=[Event.from_dict(item) for item in data["events"]],
++        )
++
++
++def utc_now_version() -> str:
++    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def empty_snapshot(*, version: str | None = None) -> Snapshot:
++    return Snapshot(version=version or utc_now_version(), next_id=1, tasks=[], events=[])
+diff --git a/repository/__init__.py b/repository/__init__.py
+--- a/repository/__init__.py
++++ b/repository/__init__.py
+@@ -6,3 +6,13 @@
+ Слой не решает, какой переход допустим, и не считает метрики.
+ Он сохраняет задачи и дописывает события, которые ему передал домен.
+ """
++
++from repository.exceptions import LockTimeoutError, SnapshotParseError, StorageError
++from repository.json_store import JsonFileRepository
++
++__all__ = [
++    "JsonFileRepository",
++    "LockTimeoutError",
++    "SnapshotParseError",
++    "StorageError",
++]
+diff --git a/repository/exceptions.py b/repository/exceptions.py
+new file mode 100644
+--- /dev/null
++++ b/repository/exceptions.py
+@@ -0,0 +1,13 @@
++"""Исключения слоя repository. HTTP-коды — задача api."""
++
++
++class StorageError(Exception):
++    """Ошибка чтения, записи или bootstrap хранилища."""
++
++
++class SnapshotParseError(StorageError):
++    """data.json не разбирается или не проходит проверку схемы."""
++
++
++class LockTimeoutError(StorageError):
++    """Не удалось получить lock за отведённое число попыток."""
+diff --git a/repository/json_store.py b/repository/json_store.py
+new file mode 100644
+--- /dev/null
++++ b/repository/json_store.py
+@@ -0,0 +1,167 @@
++"""Файловое хранилище data.json с lock и атомарной записью."""
++
++from __future__ import annotations
++
++import json
++import os
++import time
++from collections.abc import Callable
++from pathlib import Path
++from typing import Any
++
++from domain.snapshot import Event, Snapshot, empty_snapshot, utc_now_version
++from repository.exceptions import LockTimeoutError, SnapshotParseError, StorageError
++
++DEFAULT_LOCK_TTL_SECONDS = 10.0
++DEFAULT_LOCK_POLL_INTERVAL = 0.05
++DEFAULT_MAX_LOCK_ATTEMPTS = 1000
++
++DATA_FILE_NAME = "data.json"
++LOCK_FILE_NAME = ".lock"
++CORRUPT_PREFIX = "data.json.corrupted-"
++
++
++class JsonFileRepository:
++    """Реализация TaskRepository для ./data/data.json."""
++
++    def __init__(
++        self,
++        data_dir: Path | str = Path("data"),
++        *,
++        lock_ttl_seconds: float = DEFAULT_LOCK_TTL_SECONDS,
++        lock_poll_interval: float = 0.05,
++        max_lock_attempts: int = DEFAULT_MAX_LOCK_ATTEMPTS,
++    ) -> None:
++        self.data_dir = Path(data_dir)
++        self.data_file = self.data_dir / DATA_FILE_NAME
++        self.lock_file = self.data_dir / LOCK_FILE_NAME
++        self.lock_ttl_seconds = lock_ttl_seconds
++        self.lock_poll_interval = lock_poll_interval
++        self.max_lock_attempts = max_lock_attempts
++
++    def load_initial(self) -> Snapshot:
++        self._ensure_data_dir()
++        if not self.data_file.exists():
++            snapshot = empty_snapshot()
++            return self.mutate(lambda _: snapshot)
++        try:
++            return self._reload_snapshot()
++        except SnapshotParseError:
++            self._archive_corrupted()
++            snapshot = empty_snapshot()
++            return self.mutate(lambda _: snapshot)
++
++    def read_current(self) -> Snapshot:
++        self._ensure_data_dir()
++        if not self.data_file.exists():
++            raise StorageError("data.json отсутствует")
++        return self._reload_snapshot()
++
++    def mutate(self, update_fn: Callable[[Snapshot], Snapshot]) -> Snapshot:
++        for _ in range(self.max_lock_attempts):
++            self._acquire_lock()
++            try:
++                current = self._reload_snapshot_or_empty()
++                updated = update_fn(current)
++                updated.version = utc_now_version()
++                self._write_snapshot_atomic(updated)
++                return updated
++            finally:
++                self._release_lock()
++        raise LockTimeoutError("mutate: не удалось получить lock")
++
++    def save_snapshot(self, snapshot: Snapshot) -> Snapshot:
++        replacement = Snapshot(
++            version=snapshot.version,
++            next_id=snapshot.next_id,
++            tasks=list(snapshot.tasks),
++            events=list(snapshot.events),
++        )
++        return self.mutate(lambda _: replacement)
++
++    def _ensure_data_dir(self) -> None:
++        self.data_dir.mkdir(parents=True, exist_ok=True)
++
++    def _reload_snapshot(self) -> Snapshot:
++        return parse_snapshot(self.data_file.read_text(encoding="utf-8"))
++
++    def _reload_snapshot_or_empty(self) -> Snapshot:
++        if not self.data_file.exists():
++            return empty_snapshot()
++        return self._reload_snapshot()
++
++    def _archive_corrupted(self) -> None:
++        if not self.data_file.exists():
++            return
++        marker = utc_now_version().replace(":", "-")
++        target = self.data_dir / f"{CORRUPT_PREFIX}{marker}"
++        suffix = 0
++        while target.exists():
++            suffix += 1
++            target = self.data_dir / f"{CORRUPT_PREFIX}{marker}-{suffix}"
++        self.data_file.replace(target)
++
++    def _acquire_lock(self) -> None:
++        self._ensure_data_dir()
++        for attempt in range(self.max_lock_attempts):
++            try:
++                with self.lock_file.open("x", encoding="utf-8"):
++                    return
++            except FileExistsError:
++                if self._lock_is_stale():
++                    self.lock_file.unlink(missing_ok=True)
++                    continue
++                if attempt + 1 >= self.max_lock_attempts:
++                    raise LockTimeoutError("lock не получен за max_lock_attempts")
++                time.sleep(self.lock_poll_interval)
++        raise LockTimeoutError("lock не получен")
++
++    def _lock_is_stale(self) -> bool:
++        if not self.lock_file.exists():
++            return False
++        return (time.time() - self.lock_file.stat().st_mtime) >= self.lock_ttl_seconds
++
++    def _release_lock(self) -> None:
++        self.lock_file.unlink(missing_ok=True)
++
++    def _write_snapshot_atomic(self, snapshot: Snapshot) -> None:
++        self._ensure_data_dir()
++        marker = snapshot.version.replace(":", "-")
++        temp_path = self.data_dir / f"data-{marker}.json"
++        try:
++            temp_path.write_text(serialize_snapshot(snapshot), encoding="utf-8")
++            os.replace(temp_path, self.data_file)
++        except OSError as exc:
++            raise StorageError("ошибка атомарной записи") from exc
++        finally:
++            if temp_path.exists():
++                temp_path.unlink(missing_ok=True)
++
++
++def serialize_snapshot(snapshot: Snapshot) -> str:
++    body = snapshot.to_dict()
++    return json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
++
++
++def parse_snapshot(raw: str) -> Snapshot:
++    try:
++        data: Any = json.loads(raw)
++    except json.JSONDecodeError as exc:
++        raise SnapshotParseError("невалидный JSON") from exc
++    if not isinstance(data, dict):
++        raise SnapshotParseError("корень JSON должен быть объектом")
++    for key in ("version", "next_id", "tasks", "events"):
++        if key not in data:
++            raise SnapshotParseError(f"нет ключа {key!r}")
++    if not isinstance(data["version"], str):
++        raise SnapshotParseError("version должна быть строкой")
++    if not isinstance(data["next_id"], int):
++        raise SnapshotParseError("next_id должен быть int")
++    if not isinstance(data["tasks"], list):
++        raise SnapshotParseError("tasks должен быть массивом")
++    if not isinstance(data["events"], list):
++        raise SnapshotParseError("events должен быть массивом")
++    try:
++        return Snapshot.from_dict(data)
++    except (KeyError, TypeError, ValueError) as exc:
++        raise SnapshotParseError("некорректная структура Task/Event") from exc
+diff --git a/tests/test_repository.py b/tests/test_repository.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_repository.py
+@@ -0,0 +1,278 @@
++"""Тесты слоя repository: контракт TaskRepository и JsonFileRepository."""
++
++from __future__ import annotations
++
++import json
++import os
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from domain.repository import TaskRepository
++from domain.snapshot import Event, Snapshot, Task, empty_snapshot
++from repository.exceptions import LockTimeoutError, SnapshotParseError, StorageError
++from repository.json_store import JsonFileRepository, parse_snapshot, serialize_snapshot
++
++
++@pytest.fixture
++def data_dir(tmp_path: Path) -> Path:
++    return tmp_path / "data"
++
++
++@pytest.fixture
++def repo(data_dir: Path) -> JsonFileRepository:
++    return JsonFileRepository(data_dir, lock_poll_interval=0.01)
++
++
++def test_json_repository_satisfies_task_repository_protocol(repo: JsonFileRepository) -> None:
++    assert isinstance(repo, TaskRepository)
++
++
++def test_load_initial_creates_empty_data_json(data_dir: Path, repo: JsonFileRepository) -> None:
++    snapshot = repo.load_initial()
++    assert snapshot.next_id == 1
++    assert snapshot.tasks == []
++    assert snapshot.events == []
++    assert (data_dir / "data.json").is_file()
++    assert not (data_dir / ".lock").exists()
++
++
++def test_load_initial_valid_file_unchanged_version(data_dir: Path) -> None:
++    repo = JsonFileRepository(data_dir)
++    first = repo.load_initial()
++    path = data_dir / "data.json"
++    raw_before = path.read_text(encoding="utf-8")
++    second_repo = JsonFileRepository(data_dir)
++    second = second_repo.load_initial()
++    assert second.version == first.version
++    assert path.read_text(encoding="utf-8") == raw_before
++
++
++def test_read_current_matches_disk(repo: JsonFileRepository) -> None:
++    repo.load_initial()
++    on_disk = parse_snapshot((repo.data_file).read_text(encoding="utf-8"))
++    assert repo.read_current().to_dict() == on_disk.to_dict()
++
++
++def test_read_current_missing_raises(repo: JsonFileRepository) -> None:
++    with pytest.raises(StorageError):
++        repo.read_current()
++
++
++def test_mutate_persists_task_and_event(repo: JsonFileRepository) -> None:
++    repo.load_initial()
++
++    def add_task(snap: Snapshot) -> Snapshot:
++        task = Task(
++            ID=snap.next_id,
++            Title="Задача",
++            Description="",
++            CreatedAt="2026-11-11T12:00:00Z",
++            State=1,
++            CurrentStateAt="2026-11-11T12:00:00Z",
++        )
++        event = Event(TaskID=task.ID, StateFrom=0, StateTo=1, T=task.CreatedAt)
++        snap.tasks.append(task)
++        snap.events.append(event)
++        snap.next_id += 1
++        return snap
++
++    updated = repo.mutate(add_task)
++    reloaded = JsonFileRepository(repo.data_dir).load_initial()
++    assert len(reloaded.tasks) == 1
++    assert len(reloaded.events) == 1
++    assert reloaded.tasks[0].Title == "Задача"
++    assert updated.version != ""
++    assert not repo.lock_file.exists()
++
++
++def test_mutate_updates_version(
++    repo: JsonFileRepository, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    versions = iter(
++        [
++            "2026-11-11T12:00:00Z",
++            "2026-11-11T12:00:01Z",
++            "2026-11-11T12:00:02Z",
++            "2026-11-11T12:00:03Z",
++        ]
++    )
++    monkeypatch.setattr(
++        "repository.json_store.utc_now_version",
++        lambda: next(versions),
++    )
++    first = repo.load_initial()
++    second = repo.mutate(lambda s: s)
++    assert second.version != first.version
++
++
++def test_save_snapshot_interface(repo: JsonFileRepository) -> None:
++    repo.load_initial()
++    snap = empty_snapshot(version="2026-11-11T12:00:00Z")
++    snap.next_id = 3
++    saved = repo.save_snapshot(snap)
++    current = repo.read_current()
++    assert saved.next_id == 3
++    assert current.next_id == 3
++
++
++def test_events_never_shrink_on_mutate(repo: JsonFileRepository) -> None:
++    repo.load_initial()
++
++    def add_event(snap: Snapshot, n: int) -> Snapshot:
++        snap.events.append(Event(TaskID=1, StateFrom=0, StateTo=1, T=f"2026-11-11T12:00:{n:02d}Z"))
++        return snap
++
++    repo.mutate(lambda s: add_event(s, 0))
++    before = repo.read_current()
++    prefix = [e.to_dict() for e in before.events]
++    repo.mutate(lambda s: add_event(s, 1))
++    after = repo.read_current()
++    assert [e.to_dict() for e in after.events[: len(prefix)]] == prefix
++
++
++def test_bootstrap_archives_corrupt_json(data_dir: Path) -> None:
++    data_dir.mkdir(parents=True)
++    (data_dir / "data.json").write_text("{not json", encoding="utf-8")
++    repo = JsonFileRepository(data_dir, lock_poll_interval=0.01)
++    snapshot = repo.load_initial()
++    assert snapshot.tasks == []
++    assert list(data_dir.glob("data.json.corrupted-*"))
++    assert json.loads((data_dir / "data.json").read_text(encoding="utf-8"))["next_id"] == 1
++
++
++def test_bootstrap_archives_wrong_schema(data_dir: Path) -> None:
++    data_dir.mkdir(parents=True)
++    (data_dir / "data.json").write_text(json.dumps({"version": "x"}), encoding="utf-8")
++    repo = JsonFileRepository(data_dir, lock_poll_interval=0.01)
++    with pytest.raises(SnapshotParseError):
++        parse_snapshot((data_dir / "data.json").read_text(encoding="utf-8"))
++    snapshot = repo.load_initial()
++    assert snapshot.events == []
++
++
++def test_utf8_roundtrip(repo: JsonFileRepository) -> None:
++    repo.load_initial()
++
++    def add(snap: Snapshot) -> Snapshot:
++        snap.tasks.append(
++            Task(
++                ID=1,
++                Title="Задача, с запятой",
++                Description="Описание «тест»",
++                CreatedAt="2026-11-11T12:00:00Z",
++                State=1,
++                CurrentStateAt="2026-11-11T12:00:00Z",
++            )
++        )
++        snap.next_id = 2
++        return snap
++
++    repo.mutate(add)
++    body = repo.data_file.read_text(encoding="utf-8")
++    assert "Задача, с запятой" in body
++    assert repo.read_current().tasks[0].Title == "Задача, с запятой"
++
++
++def test_stale_lock_is_replaced(data_dir: Path) -> None:
++    repo = JsonFileRepository(data_dir, lock_ttl_seconds=0.2, lock_poll_interval=0.01)
++    repo.load_initial()
++    repo.lock_file.touch()
++    old = time.time() - 5
++    os.utime(repo.lock_file, (old, old))
++    repo.mutate(lambda s: s)
++    assert not repo.lock_file.exists()
++
++
++def test_lock_timeout_when_held(data_dir: Path) -> None:
++    repo = JsonFileRepository(
++        data_dir,
++        lock_poll_interval=0.01,
++        max_lock_attempts=3,
++        lock_ttl_seconds=3600,
++    )
++    repo.load_initial()
++    repo.lock_file.touch()
++    with pytest.raises(LockTimeoutError):
++        repo.mutate(lambda s: s)
++
++
++def test_release_lock_after_failed_write(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    repo = JsonFileRepository(data_dir, lock_poll_interval=0.01)
++    repo.load_initial()
++
++    def boom(_snapshot: Snapshot) -> Snapshot:
++        raise RuntimeError("update_fn failed")
++
++    with pytest.raises(RuntimeError):
++        repo.mutate(boom)
++    assert not repo.lock_file.exists()
++
++
++def test_atomic_write_keeps_previous_on_replace_error(
++    data_dir: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    repo = JsonFileRepository(data_dir, lock_poll_interval=0.01)
++    repo.load_initial()
++    before = repo.data_file.read_text(encoding="utf-8")
++
++    def fail_replace(src: str, dst: str) -> None:
++        raise OSError("replace failed")
++
++    monkeypatch.setattr("repository.json_store.os.replace", fail_replace)
++    with pytest.raises(StorageError):
++        repo.mutate(lambda s: s)
++    assert repo.data_file.read_text(encoding="utf-8") == before
++    assert not repo.lock_file.exists()
++
++
++def test_concurrent_mutates_append_both_events(data_dir: Path) -> None:
++    repo = JsonFileRepository(data_dir, lock_poll_interval=0.005)
++    repo.load_initial()
++    errors: list[Exception] = []
++
++    def worker(label: int) -> None:
++        try:
++
++            def append_event(snap: Snapshot, n: int = label) -> Snapshot:
++                snap.events.append(
++                    Event(TaskID=1, StateFrom=0, StateTo=1, T=f"2026-11-11T12:00:{n:02d}Z")
++                )
++                return snap
++
++            repo.mutate(append_event)
++        except Exception as exc:  # pragma: no cover - collected in errors
++            errors.append(exc)
++
++    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join(timeout=10)
++    assert not errors
++    assert len(repo.read_current().events) == 2
++
++
++def test_serialize_parse_roundtrip() -> None:
++    snap = empty_snapshot(version="2026-11-11T13:00:00Z")
++    snap.tasks.append(
++        Task(
++            ID=1,
++            Title="t",
++            Description="",
++            CreatedAt="2026-11-11T13:00:00Z",
++            State=1,
++            CurrentStateAt="2026-11-11T13:00:00Z",
++        )
++    )
++    parsed = parse_snapshot(serialize_snapshot(snap))
++    assert parsed.to_dict() == snap.to_dict()
++
++
++def test_ensure_data_dir_created(tmp_path: Path) -> None:
++    nested = tmp_path / "nested" / "data"
++    repo = JsonFileRepository(nested)
++    repo.load_initial()
++    assert nested.is_dir()

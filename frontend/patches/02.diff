@@ -1,0 +1,904 @@
+diff --git a/frontend/UI.md b/frontend/UI.md
+new file mode 100644
+--- /dev/null
++++ b/frontend/UI.md
+@@ -0,0 +1,49 @@
++# FlowTasks UI
++
++Минималистичный интерфейс. Слои кода: `src/components/ui` (кнопки, поля, карточки), `src/theme` (светлая и тёмная темы), `src/api` (запросы к backend), `src/types` (задачи, метрики, ошибки API). Компоненты не ходят в сеть.
++
++## Цвет
++
++Светлая тема — пропорция 60 / 30 / 10:
++
++| Роль | Доля | Токен | Цвет |
++| --- | --- | --- | --- |
++| Фон и нейтральная база | 60% | `--bg`, `--surface` | `#FFFFFF` |
++| Вторичный | 30% | `--secondary` | `#FFCFAB` |
++| Акцент | 10% | `--accent` | `#002F55` |
++
++Текст на светлом фоне — `#002F55`. Текст на акцентной кнопке — белый. Вторичная кнопка и бейдж Backlog — персиковый фон и тот же тёмно-синий текст.
++
++Тёмная тема держит ту же пару синий / персик, но меняет, кто из них несёт акцент:
++
++| Токен | Цвет | Зачем |
++| --- | --- | --- |
++| `--bg` | `#07141F` | `#002F55`, затемнённый до фона |
++| `--surface` | `#0E2433` | Карточки чуть светлее фона |
++| `--secondary` | `#E7B48F` | Персик чуть глубже, чтобы большие пятна не светились |
++| `--accent` | `#FFCFAB` | Акцент на тёмном — исходный вторичный цвет |
++| `--on-accent` | `#002F55` | Текст на персиковой кнопке |
++| `--text` | `#F7F1EA` | Тёплый светлый текст |
++| `--muted` | `#C4B4A6` | Подписи полей |
++| `--border` | `#24384A` | Границы карточек и ghost-кнопок |
++
++Тема выбирается переключателем в шапке и пишется в `localStorage` (`flowtasks-theme`). До первого выбора берётся `prefers-color-scheme`. Атрибут `data-theme` стоит на `<html>`.
++
++## Шрифт
++
++Семейство Calibri. В CSS: `Calibri, "Calibri Light", "Segoe UI", sans-serif`. Файлы шрифта в репозиторий не кладутся: Calibri берётся из системы, дальше идёт близкий системный гротеск.
++
++Базовый размер текста — 18px, межстрочный интервал — 1.45.
++
++## Форма
++
++Закругление `--radius: 8px`. У карточки и основной кнопки мягкая тень. Поля с тонкой границей `--border`. Фокус — обводка 2px цветом `--accent`.
++
++Кнопки: `primary` (акцент), `secondary` (персик), `ghost` (прозрачная с границей). Бейджи состояний: Backlog, InProgress, Done.
++
++## Слои
++
++- `src/types` — поля JSON как в API: `ID`, `Title`, `State` и остальные.
++- `src/api` — `listTasks`, `createTask`, `getTask`, `updateTask`, `deleteTask`, `transitionTask`, `getMetrics`. Базовый адрес — `VITE_API_BASE_URL`, иначе `http://127.0.0.1:8001`. Ошибка ответа становится `ApiError` со статусом и кодом.
++- `src/components/ui` — только разметка и стили.
++- `src/styles/global.css` — токены и внешний вид этих компонентов.
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+deleted file mode 100644
+--- a/frontend/src/App.css
++++ /dev/null
+@@ -1,9 +0,0 @@
+-.app {
+-  margin: 4rem auto;
+-  max-width: 40rem;
+-  font-family: system-ui, sans-serif;
+-}
+-
+-.app h1 {
+-  margin-bottom: 0.5rem;
+-}
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+deleted file mode 100644
+--- a/frontend/src/App.tsx
++++ /dev/null
+@@ -1,12 +0,0 @@
+-import './App.css'
+-
+-function App() {
+-  return (
+-    <main className="app">
+-      <h1>FlowTasks</h1>
+-      <p>Каркас фронтенда: React, TypeScript и Vite.</p>
+-    </main>
+-  )
+-}
+-
+-export default App
+diff --git a/frontend/src/api/http.ts b/frontend/src/api/http.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/api/http.ts
+@@ -0,0 +1,61 @@
++import type { ApiErrorBody, ApiErrorCode } from '../types/error.ts'
++
++const errorCodes = new Set<ApiErrorCode>([
++  'not_found',
++  'invalid_transition',
++  'invalid_title',
++  'invalid_state',
++  'invalid_task_id',
++  'invalid_query',
++  'invalid_body',
++  'invalid_input',
++  'storage_error',
++])
++
++export class ApiError extends Error {
++  readonly status: number
++  readonly code: ApiErrorCode
++
++  constructor(status: number, code: ApiErrorCode, message: string) {
++    super(message)
++    this.name = 'ApiError'
++    this.status = status
++    this.code = code
++  }
++}
++
++function apiBase(): string {
++  const configured = import.meta.env.VITE_API_BASE_URL?.trim()
++  if (!configured) return 'http://127.0.0.1:8001'
++  return configured.replace(/\/$/, '')
++}
++
++function isErrorBody(value: unknown): value is ApiErrorBody {
++  if (typeof value !== 'object' || value === null) return false
++  const body = value as { error?: unknown; message?: unknown }
++  return (
++    typeof body.error === 'string' &&
++    errorCodes.has(body.error as ApiErrorCode) &&
++    typeof body.message === 'string' &&
++    body.message.length > 0
++  )
++}
++
++export async function request<T>(path: string, init?: RequestInit): Promise<T> {
++  const headers = new Headers(init?.headers)
++  if (!headers.has('Accept')) headers.set('Accept', 'application/json')
++  if (init?.body !== undefined && !headers.has('Content-Type')) {
++    headers.set('Content-Type', 'application/json')
++  }
++
++  const response = await fetch(`${apiBase()}${path}`, { ...init, headers })
++  if (response.status === 204) return undefined as T
++
++  const text = await response.text()
++  const payload: unknown = text === '' ? null : JSON.parse(text)
++  if (!response.ok) {
++    if (isErrorBody(payload)) throw new ApiError(response.status, payload.error, payload.message)
++    throw new ApiError(response.status, 'invalid_body', response.statusText || 'Ошибка запроса')
++  }
++  return payload as T
++}
+diff --git a/frontend/src/api/metrics.ts b/frontend/src/api/metrics.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/api/metrics.ts
+@@ -0,0 +1,6 @@
++import type { Metrics } from '../types/metrics.ts'
++import { request } from './http.ts'
++
++export function getMetrics(): Promise<Metrics> {
++  return request<Metrics>('/metrics')
++}
+diff --git a/frontend/src/api/tasks.ts b/frontend/src/api/tasks.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/api/tasks.ts
+@@ -0,0 +1,37 @@
++import type { Task, TaskCreate, TaskListQuery, TaskUpdate } from '../types/task.ts'
++import { request } from './http.ts'
++
++function listQuery(query: TaskListQuery | undefined): string {
++  if (!query) return ''
++  const params = new URLSearchParams()
++  if (query.state !== undefined) params.set('state', String(query.state))
++  if (query.tag !== undefined) params.set('tag', String(query.tag))
++  if (query.limit !== undefined) params.set('limit', String(query.limit))
++  if (query.offset !== undefined) params.set('offset', String(query.offset))
++  const text = params.toString()
++  return text === '' ? '' : `?${text}`
++}
++
++export function listTasks(query?: TaskListQuery): Promise<Task[]> {
++  return request<Task[]>(`/tasks${listQuery(query)}`)
++}
++
++export function createTask(body: TaskCreate): Promise<Task> {
++  return request<Task>('/tasks', { method: 'POST', body: JSON.stringify(body) })
++}
++
++export function getTask(taskId: number): Promise<Task> {
++  return request<Task>(`/tasks/${taskId}`)
++}
++
++export function updateTask(taskId: number, body: TaskUpdate): Promise<Task> {
++  return request<Task>(`/tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify(body) })
++}
++
++export function deleteTask(taskId: number): Promise<void> {
++  return request<void>(`/tasks/${taskId}`, { method: 'DELETE' })
++}
++
++export function transitionTask(taskId: number): Promise<Task> {
++  return request<Task>(`/tasks/${taskId}/transition`, { method: 'POST' })
++}
+diff --git a/frontend/src/app/App.tsx b/frontend/src/app/App.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/app/App.tsx
+@@ -0,0 +1,50 @@
++import { Badge } from '../components/ui/Badge.tsx'
++import { Button } from '../components/ui/Button.tsx'
++import { Card } from '../components/ui/Card.tsx'
++import { Stack } from '../components/ui/Stack.tsx'
++import { TextArea } from '../components/ui/TextArea.tsx'
++import { TextField } from '../components/ui/TextField.tsx'
++import { ThemeToggle } from '../components/ui/ThemeToggle.tsx'
++import { ThemeProvider } from '../theme/ThemeProvider.tsx'
++import { TaskState } from '../types/task.ts'
++
++export function App() {
++  return (
++    <ThemeProvider>
++      <div className="shell">
++        <header className="topbar">
++          <span className="brand">FlowTasks</span>
++          <ThemeToggle />
++        </header>
++        <main>
++          <h1>Доска</h1>
++          <p className="lede">Минимальный каркас: светлая и тёмная темы, общие поля и действия.</p>
++          <Stack>
++            <div className="row">
++              <Badge state={TaskState.Backlog} />
++              <Badge state={TaskState.InProgress} />
++              <Badge state={TaskState.Done} />
++            </div>
++            <Card title="Задача">
++              <form
++                onSubmit={(event) => {
++                  event.preventDefault()
++                }}
++              >
++                <Stack>
++                  <TextField label="Название" name="title" placeholder="Короткий заголовок" />
++                  <TextArea label="Описание" name="description" placeholder="Необязательно" />
++                  <div className="row">
++                    <Button type="submit">Сохранить</Button>
++                    <Button variant="secondary">Отмена</Button>
++                    <Button variant="ghost">Удалить</Button>
++                  </div>
++                </Stack>
++              </form>
++            </Card>
++          </Stack>
++        </main>
++      </div>
++    </ThemeProvider>
++  )
++}
+diff --git a/frontend/src/components/ui/Badge.tsx b/frontend/src/components/ui/Badge.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/Badge.tsx
+@@ -0,0 +1,22 @@
++import { TaskState, type TaskState as TaskStateValue } from '../../types/task.ts'
++import { cx } from './cx.ts'
++
++const labels: Record<TaskStateValue, string> = {
++  [TaskState.Backlog]: 'Backlog',
++  [TaskState.InProgress]: 'InProgress',
++  [TaskState.Done]: 'Done',
++}
++
++const variants: Record<TaskStateValue, string> = {
++  [TaskState.Backlog]: 'badge--backlog',
++  [TaskState.InProgress]: 'badge--progress',
++  [TaskState.Done]: 'badge--done',
++}
++
++type BadgeProps = {
++  state: TaskStateValue
++}
++
++export function Badge({ state }: BadgeProps) {
++  return <span className={cx('badge', variants[state])}>{labels[state]}</span>
++}
+diff --git a/frontend/src/components/ui/Button.tsx b/frontend/src/components/ui/Button.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/Button.tsx
+@@ -0,0 +1,12 @@
++import type { ButtonHTMLAttributes } from 'react'
++import { cx } from './cx.ts'
++
++type ButtonVariant = 'primary' | 'secondary' | 'ghost'
++
++type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
++  variant?: ButtonVariant
++}
++
++export function Button({ variant = 'primary', className, type = 'button', ...rest }: ButtonProps) {
++  return <button type={type} className={cx('button', `button--${variant}`, className)} {...rest} />
++}
+diff --git a/frontend/src/components/ui/Card.tsx b/frontend/src/components/ui/Card.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/Card.tsx
+@@ -0,0 +1,17 @@
++import type { ReactNode } from 'react'
++import { cx } from './cx.ts'
++
++type CardProps = {
++  title?: string
++  children: ReactNode
++  className?: string
++}
++
++export function Card({ title, children, className }: CardProps) {
++  return (
++    <section className={cx('card', className)}>
++      {title ? <h2 className="card__title">{title}</h2> : null}
++      {children}
++    </section>
++  )
++}
+diff --git a/frontend/src/components/ui/Stack.tsx b/frontend/src/components/ui/Stack.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/Stack.tsx
+@@ -0,0 +1,12 @@
++import type { ReactNode } from 'react'
++import { cx } from './cx.ts'
++
++type StackProps = {
++  children: ReactNode
++  gap?: 'sm' | 'md'
++  className?: string
++}
++
++export function Stack({ children, gap = 'md', className }: StackProps) {
++  return <div className={cx('stack', `stack--${gap}`, className)}>{children}</div>
++}
+diff --git a/frontend/src/components/ui/TextArea.tsx b/frontend/src/components/ui/TextArea.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/TextArea.tsx
+@@ -0,0 +1,18 @@
++import { useId, type TextareaHTMLAttributes } from 'react'
++import { cx } from './cx.ts'
++
++type TextAreaProps = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, 'id'> & {
++  label: string
++  id?: string
++}
++
++export function TextArea({ label, id, className, rows = 4, ...rest }: TextAreaProps) {
++  const generatedId = useId()
++  const fieldId = id ?? generatedId
++  return (
++    <label className={cx('field', className)} htmlFor={fieldId}>
++      <span className="field__label">{label}</span>
++      <textarea id={fieldId} className="field__control" rows={rows} {...rest} />
++    </label>
++  )
++}
+diff --git a/frontend/src/components/ui/TextField.tsx b/frontend/src/components/ui/TextField.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/TextField.tsx
+@@ -0,0 +1,18 @@
++import { useId, type InputHTMLAttributes } from 'react'
++import { cx } from './cx.ts'
++
++type TextFieldProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'id'> & {
++  label: string
++  id?: string
++}
++
++export function TextField({ label, id, className, ...rest }: TextFieldProps) {
++  const generatedId = useId()
++  const fieldId = id ?? generatedId
++  return (
++    <label className={cx('field', className)} htmlFor={fieldId}>
++      <span className="field__label">{label}</span>
++      <input id={fieldId} className="field__control" {...rest} />
++    </label>
++  )
++}
+diff --git a/frontend/src/components/ui/ThemeToggle.tsx b/frontend/src/components/ui/ThemeToggle.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/ThemeToggle.tsx
+@@ -0,0 +1,13 @@
++import { useTheme } from '../../theme/useTheme.ts'
++import { Button } from './Button.tsx'
++
++export function ThemeToggle() {
++  const { theme, setTheme } = useTheme()
++  const next = theme === 'dark' ? 'light' : 'dark'
++  const label = theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'
++  return (
++    <Button variant="ghost" aria-pressed={theme === 'dark'} onClick={() => setTheme(next)}>
++      {label}
++    </Button>
++  )
++}
+diff --git a/frontend/src/components/ui/cx.ts b/frontend/src/components/ui/cx.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ui/cx.ts
+@@ -0,0 +1,3 @@
++export function cx(...parts: Array<string | false | undefined>): string {
++  return parts.filter(Boolean).join(' ')
++}
+diff --git a/frontend/src/index.css b/frontend/src/index.css
+deleted file mode 100644
+--- a/frontend/src/index.css
++++ /dev/null
+@@ -1,111 +0,0 @@
+-:root {
+-  --text: #6b6375;
+-  --text-h: #08060d;
+-  --bg: #fff;
+-  --border: #e5e4e7;
+-  --code-bg: #f4f3ec;
+-  --accent: #aa3bff;
+-  --accent-bg: rgba(170, 59, 255, 0.1);
+-  --accent-border: rgba(170, 59, 255, 0.5);
+-  --social-bg: rgba(244, 243, 236, 0.5);
+-  --shadow:
+-    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+-
+-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+-  --mono: ui-monospace, Consolas, monospace;
+-
+-  font: 18px/145% var(--sans);
+-  letter-spacing: 0.18px;
+-  color-scheme: light dark;
+-  color: var(--text);
+-  background: var(--bg);
+-  font-synthesis: none;
+-  text-rendering: optimizeLegibility;
+-  -webkit-font-smoothing: antialiased;
+-  -moz-osx-font-smoothing: grayscale;
+-
+-  @media (max-width: 1024px) {
+-    font-size: 16px;
+-  }
+-}
+-
+-@media (prefers-color-scheme: dark) {
+-  :root {
+-    --text: #9ca3af;
+-    --text-h: #f3f4f6;
+-    --bg: #16171d;
+-    --border: #2e303a;
+-    --code-bg: #1f2028;
+-    --accent: #c084fc;
+-    --accent-bg: rgba(192, 132, 252, 0.15);
+-    --accent-border: rgba(192, 132, 252, 0.5);
+-    --social-bg: rgba(47, 48, 58, 0.5);
+-    --shadow:
+-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+-  }
+-
+-  #social .button-icon {
+-    filter: invert(1) brightness(2);
+-  }
+-}
+-
+-#root {
+-  width: 1126px;
+-  max-width: 100%;
+-  margin: 0 auto;
+-  text-align: center;
+-  border-inline: 1px solid var(--border);
+-  min-height: 100svh;
+-  display: flex;
+-  flex-direction: column;
+-  box-sizing: border-box;
+-}
+-
+-body {
+-  margin: 0;
+-}
+-
+-h1,
+-h2 {
+-  font-family: var(--heading);
+-  font-weight: 500;
+-  color: var(--text-h);
+-}
+-
+-h1 {
+-  font-size: 56px;
+-  letter-spacing: -1.68px;
+-  margin: 32px 0;
+-  @media (max-width: 1024px) {
+-    font-size: 36px;
+-    margin: 20px 0;
+-  }
+-}
+-h2 {
+-  font-size: 24px;
+-  line-height: 118%;
+-  letter-spacing: -0.24px;
+-  margin: 0 0 8px;
+-  @media (max-width: 1024px) {
+-    font-size: 20px;
+-  }
+-}
+-p {
+-  margin: 0;
+-}
+-
+-code,
+-.counter {
+-  font-family: var(--mono);
+-  display: inline-flex;
+-  border-radius: 4px;
+-  color: var(--text-h);
+-}
+-
+-code {
+-  font-size: 15px;
+-  line-height: 135%;
+-  padding: 4px 8px;
+-  background: var(--code-bg);
+-}
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -1,7 +1,10 @@
+ import { StrictMode } from 'react'
+ import { createRoot } from 'react-dom/client'
+-import './index.css'
+-import App from './App.tsx'
++import { App } from './app/App.tsx'
++import './styles/global.css'
++import { applyTheme, readTheme } from './theme/theme.ts'
++
++applyTheme(readTheme())
+ 
+ createRoot(document.getElementById('root')!).render(
+   <StrictMode>
+diff --git a/frontend/src/styles/global.css b/frontend/src/styles/global.css
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/styles/global.css
+@@ -0,0 +1,206 @@
++:root {
++  color-scheme: light;
++  --bg: #ffffff;
++  --surface: #ffffff;
++  --secondary: #ffcfab;
++  --secondary-hover: #f3c09a;
++  --accent: #002f55;
++  --on-accent: #ffffff;
++  --text: #002f55;
++  --muted: #4e6478;
++  --border: #f0e2d6;
++  --shadow: 0 1px 2px rgba(0, 47, 85, 0.08), 0 8px 20px rgba(0, 47, 85, 0.06);
++  --radius: 8px;
++  --font: Calibri, "Calibri Light", "Segoe UI", sans-serif;
++  --space: 16px;
++}
++
++:root[data-theme='dark'] {
++  color-scheme: dark;
++  --bg: #07141f;
++  --surface: #0e2433;
++  --secondary: #e7b48f;
++  --secondary-hover: #f0c4a4;
++  --accent: #ffcfab;
++  --on-accent: #002f55;
++  --text: #f7f1ea;
++  --muted: #c4b4a6;
++  --border: #24384a;
++  --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 20px rgba(0, 0, 0, 0.28);
++}
++
++*,
++*::before,
++*::after {
++  box-sizing: border-box;
++}
++
++body {
++  margin: 0;
++  min-height: 100vh;
++  background: var(--bg);
++  color: var(--text);
++  font-family: var(--font);
++  font-size: 18px;
++  line-height: 1.45;
++}
++
++h1,
++h2,
++p {
++  margin: 0;
++}
++
++button,
++input,
++textarea {
++  font: inherit;
++  color: inherit;
++}
++
++.shell {
++  width: min(720px, calc(100% - 32px));
++  margin: 0 auto;
++  padding: 32px 0 48px;
++}
++
++.topbar {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 16px;
++  margin-bottom: 28px;
++}
++
++.brand {
++  font-size: 20px;
++  font-weight: 700;
++  letter-spacing: 0.01em;
++}
++
++.lede {
++  margin: 8px 0 24px;
++  max-width: 38rem;
++  color: var(--muted);
++}
++
++.row {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.stack {
++  display: flex;
++  flex-direction: column;
++}
++
++.stack--sm {
++  gap: 8px;
++}
++
++.stack--md {
++  gap: 16px;
++}
++
++.button {
++  border: 1px solid transparent;
++  border-radius: var(--radius);
++  padding: 8px 14px;
++  background: var(--accent);
++  color: var(--on-accent);
++  box-shadow: 0 1px 2px rgba(0, 47, 85, 0.12);
++  cursor: pointer;
++}
++
++.button:hover {
++  filter: brightness(1.08);
++}
++
++.button:focus-visible,
++.field__control:focus-visible {
++  outline: 2px solid var(--accent);
++  outline-offset: 2px;
++}
++
++.button--secondary {
++  background: var(--secondary);
++  color: #002f55;
++}
++
++.button--secondary:hover {
++  background: var(--secondary-hover);
++  filter: none;
++}
++
++.button--ghost {
++  background: transparent;
++  color: var(--text);
++  border-color: var(--border);
++  box-shadow: none;
++}
++
++.button--ghost:hover {
++  background: color-mix(in srgb, var(--secondary) 45%, transparent);
++  filter: none;
++}
++
++.field {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++}
++
++.field__label {
++  font-size: 15px;
++  color: var(--muted);
++}
++
++.field__control {
++  width: 100%;
++  border: 1px solid var(--border);
++  border-radius: var(--radius);
++  padding: 10px 12px;
++  background: var(--surface);
++  box-shadow: inset 0 1px 1px rgba(0, 47, 85, 0.04);
++}
++
++.card {
++  padding: 20px;
++  border: 1px solid var(--border);
++  border-radius: var(--radius);
++  background: var(--surface);
++  box-shadow: var(--shadow);
++}
++
++.card__title {
++  margin-bottom: 16px;
++  font-size: 22px;
++  font-weight: 700;
++}
++
++.badge {
++  display: inline-flex;
++  align-items: center;
++  border-radius: 999px;
++  padding: 4px 10px;
++  font-size: 14px;
++  line-height: 1.2;
++}
++
++.badge--backlog {
++  background: var(--secondary);
++  color: #002f55;
++}
++
++.badge--progress {
++  background: var(--accent);
++  color: var(--on-accent);
++}
++
++.badge--done {
++  background: transparent;
++  color: var(--text);
++  border: 1px solid var(--border);
++}
+diff --git a/frontend/src/theme/ThemeProvider.tsx b/frontend/src/theme/ThemeProvider.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/theme/ThemeProvider.tsx
+@@ -0,0 +1,14 @@
++import { useEffect, useState, type ReactNode } from 'react'
++import { ThemeContext } from './context.ts'
++import { applyTheme, readTheme, themeStorageKey, type ThemeName } from './theme.ts'
++
++export function ThemeProvider({ children }: { children: ReactNode }) {
++  const [theme, setTheme] = useState<ThemeName>(readTheme)
++
++  useEffect(() => {
++    applyTheme(theme)
++    localStorage.setItem(themeStorageKey, theme)
++  }, [theme])
++
++  return <ThemeContext.Provider value={{ theme, setTheme }}>{children}</ThemeContext.Provider>
++}
+diff --git a/frontend/src/theme/context.ts b/frontend/src/theme/context.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/theme/context.ts
+@@ -0,0 +1,9 @@
++import { createContext } from 'react'
++import type { ThemeName } from './theme.ts'
++
++export type ThemeContextValue = {
++  theme: ThemeName
++  setTheme: (theme: ThemeName) => void
++}
++
++export const ThemeContext = createContext<ThemeContextValue | null>(null)
+diff --git a/frontend/src/theme/theme.ts b/frontend/src/theme/theme.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/theme/theme.ts
+@@ -0,0 +1,14 @@
++export type ThemeName = 'light' | 'dark'
++
++export const themeStorageKey = 'flowtasks-theme'
++
++export function readTheme(): ThemeName {
++  const stored = localStorage.getItem(themeStorageKey)
++  if (stored === 'light' || stored === 'dark') return stored
++  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
++}
++
++export function applyTheme(theme: ThemeName): void {
++  document.documentElement.dataset.theme = theme
++  document.documentElement.style.colorScheme = theme
++}
+diff --git a/frontend/src/theme/useTheme.ts b/frontend/src/theme/useTheme.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/theme/useTheme.ts
+@@ -0,0 +1,8 @@
++import { useContext } from 'react'
++import { ThemeContext, type ThemeContextValue } from './context.ts'
++
++export function useTheme(): ThemeContextValue {
++  const value = useContext(ThemeContext)
++  if (!value) throw new Error('useTheme используется внутри ThemeProvider')
++  return value
++}
+diff --git a/frontend/src/types/error.ts b/frontend/src/types/error.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/types/error.ts
+@@ -0,0 +1,15 @@
++export type ApiErrorCode =
++  | 'not_found'
++  | 'invalid_transition'
++  | 'invalid_title'
++  | 'invalid_state'
++  | 'invalid_task_id'
++  | 'invalid_query'
++  | 'invalid_body'
++  | 'invalid_input'
++  | 'storage_error'
++
++export type ApiErrorBody = {
++  error: ApiErrorCode
++  message: string
++}
+diff --git a/frontend/src/types/metrics.ts b/frontend/src/types/metrics.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/types/metrics.ts
+@@ -0,0 +1,5 @@
++export type Metrics = {
++  CycleTime: number
++  LeadTime: number
++  Throughput: number
++}
+diff --git a/frontend/src/types/task.ts b/frontend/src/types/task.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/types/task.ts
+@@ -0,0 +1,33 @@
++export const TaskState = {
++  Backlog: 1,
++  InProgress: 2,
++  Done: 3,
++} as const
++
++export type TaskState = (typeof TaskState)[keyof typeof TaskState]
++
++export type Task = {
++  ID: number
++  Title: string
++  Description: string
++  CreatedAt: string
++  State: TaskState
++  CurrentStateAt: string
++}
++
++export type TaskCreate = {
++  Title: string
++  Description?: string
++}
++
++export type TaskUpdate = {
++  Title?: string
++  Description?: string
++}
++
++export type TaskListQuery = {
++  state?: TaskState
++  tag?: number
++  limit?: number
++  offset?: number
++}
+diff --git a/frontend/src/vite-env.d.ts b/frontend/src/vite-env.d.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/vite-env.d.ts
+@@ -0,0 +1,9 @@
++/// <reference types="vite/client" />
++
++interface ImportMetaEnv {
++  readonly VITE_API_BASE_URL?: string
++}
++
++interface ImportMeta {
++  readonly env: ImportMetaEnv
++}

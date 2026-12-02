@@ -1,0 +1,249 @@
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,6 +7,9 @@
+ dependencies = [
+     "fastapi==0.162.5",
+     "pydantic==2.14.3",
++    "alembic==1.20.1",
++    "psycopg[binary]==3.3.9",
++    "sqlalchemy==2.1.9",
+     "uvicorn[standard]==0.54.0",
+ ]
+ 
+diff --git a/requirements.txt b/requirements.txt
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,3 +1,6 @@
+ fastapi==0.162.5
+ pydantic==2.14.3
+ uvicorn[standard]==0.54.0
++alembic==1.20.1
++psycopg[binary]==3.3.9
++sqlalchemy==2.1.9
+diff --git a/docker/Dockerfile b/docker/Dockerfile
+--- a/docker/Dockerfile
++++ b/docker/Dockerfile
+@@ -14,6 +14,8 @@
+ COPY domain ./domain
+ COPY repository ./repository
+ COPY pkg ./pkg
++COPY alembic.ini ./
++COPY migrations ./migrations
+ 
+ RUN pip install --no-cache-dir .
+ 
+@@ -27,6 +29,8 @@
+ WORKDIR /app
+ 
+ COPY --from=build /opt/venv /opt/venv
++COPY --from=build /src/alembic.ini /app/alembic.ini
++COPY --from=build /src/migrations /app/migrations
+ 
+ RUN adduser -D -u 1000 appuser \
+     && mkdir -p /app/data \
+diff --git a/api/app.py b/api/app.py
+--- a/api/app.py
++++ b/api/app.py
+@@ -7,6 +7,7 @@
+ from fastapi import FastAPI
+ 
+ from api.errors import register_exception_handlers
++from api.migrate import upgrade_database
+ from api.routes import router
+ from domain.service import TaskService
+ from repository.json_store import JsonFileRepository
+@@ -14,6 +15,7 @@
+ 
+ def create_app(data_dir: Path | str | None = None) -> FastAPI:
+     """Приложение с одним TaskService и файловым репозиторием."""
++    upgrade_database()
+     root = Path("data") if data_dir is None else Path(data_dir)
+     service = TaskService(JsonFileRepository(root))
+     app = FastAPI(title="FlowTasks", version="0.1.0")
+diff --git a/api/migrate.py b/api/migrate.py
+new file mode 100644
+--- /dev/null
++++ b/api/migrate.py
+@@ -0,0 +1,48 @@
++"""Проверка и прогон миграций Alembic при старте приложения."""
++
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++
++def _database_url() -> str | None:
++    raw = os.environ.get("DATABASE_URL")
++    if raw is None or raw.strip() == "":
++        return None
++    return raw.strip()
++
++
++def _driver_url(url: str) -> str:
++    if url.startswith("postgresql+psycopg://"):
++        return url
++    if url.startswith("postgres://"):
++        url = "postgresql://" + url.removeprefix("postgres://")
++    if url.startswith("postgresql://"):
++        return "postgresql+psycopg://" + url.removeprefix("postgresql://")
++    return url
++
++
++def _project_root() -> Path:
++    cwd = Path.cwd()
++    if (cwd / "alembic.ini").is_file() and (cwd / "migrations").is_dir():
++        return cwd
++    checkout = Path(__file__).resolve().parents[1]
++    if (checkout / "alembic.ini").is_file() and (checkout / "migrations").is_dir():
++        return checkout
++    raise RuntimeError("Не найдены alembic.ini и migrations")
++
++
++def upgrade_database() -> None:
++    """Доводит схему до head. Без DATABASE_URL шаг пропускается."""
++    raw = _database_url()
++    if raw is None:
++        return
++    from alembic import command
++    from alembic.config import Config
++
++    root = _project_root()
++    config = Config(str(root / "alembic.ini"))
++    config.set_main_option("script_location", str(root / "migrations"))
++    config.set_main_option("sqlalchemy.url", _driver_url(raw).replace("%", "%%"))
++    command.upgrade(config, "head")
+diff --git a/alembic.ini b/alembic.ini
+new file mode 100644
+--- /dev/null
++++ b/alembic.ini
+@@ -0,0 +1,4 @@
++[alembic]
++script_location = migrations
++prepend_sys_path = .
++sqlalchemy.url = postgresql+psycopg://flowtasks:flowtasks@localhost:5432/flowtasks
+diff --git a/migrations/env.py b/migrations/env.py
+new file mode 100644
+--- /dev/null
++++ b/migrations/env.py
+@@ -0,0 +1,34 @@
++"""Среда Alembic. URL при старте приложения подставляет api.migrate."""
++
++from __future__ import annotations
++
++from alembic import context
++from sqlalchemy import engine_from_config, pool
++
++config = context.config
++
++
++def run_migrations_offline() -> None:
++    url = config.get_main_option("sqlalchemy.url")
++    context.configure(url=url, literal_binds=True, dialect_opts={"paramstyle": "named"})
++    with context.begin_transaction():
++        context.run_migrations()
++
++
++def run_migrations_online() -> None:
++    section = config.get_section(config.config_ini_section) or {}
++    connectable = engine_from_config(
++        section,
++        prefix="sqlalchemy.",
++        poolclass=pool.NullPool,
++    )
++    with connectable.connect() as connection:
++        context.configure(connection=connection)
++        with context.begin_transaction():
++            context.run_migrations()
++
++
++if context.is_offline_mode():
++    run_migrations_offline()
++else:
++    run_migrations_online()
+diff --git a/migrations/versions/0001_base_schema.py b/migrations/versions/0001_base_schema.py
+new file mode 100644
+--- /dev/null
++++ b/migrations/versions/0001_base_schema.py
+@@ -0,0 +1,80 @@
++"""Базовая схема FlowTasks: задачи, журнал, теги.
++
++Revision ID: 0001_base
++Revises:
++Create Date: 2026-11-18
++"""
++
++from __future__ import annotations
++
++from alembic import op
++
++revision = "0001_base"
++down_revision = None
++branch_labels = None
++depends_on = None
++
++_UPGRADE = (
++    """
++    CREATE TABLE state (
++        id smallint PRIMARY KEY,
++        name text NOT NULL UNIQUE
++    )
++    """,
++    """
++    INSERT INTO state (id, name) VALUES
++        (1, 'Backlog'),
++        (2, 'InProgress'),
++        (3, 'Done')
++    """,
++    """
++    CREATE TABLE task (
++        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
++        title text NOT NULL CHECK (title = btrim(title) AND title <> ''),
++        description text NOT NULL DEFAULT '' CHECK (description = btrim(description)),
++        created_at timestamptz NOT NULL,
++        state smallint NOT NULL REFERENCES state (id),
++        current_state_at timestamptz NOT NULL
++    )
++    """,
++    """
++    CREATE TABLE event (
++        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
++        task_id bigint NOT NULL,
++        state_from smallint NOT NULL CHECK (state_from IN (0, 1, 2, 3)),
++        state_to smallint NOT NULL CHECK (state_to IN (0, 1, 2, 3)),
++        t timestamptz NOT NULL
++    )
++    """,
++    """
++    CREATE TABLE tag (
++        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
++        name text NOT NULL UNIQUE CHECK (name = btrim(name) AND name <> '')
++    )
++    """,
++    """
++    CREATE TABLE task_tag (
++        task_id bigint NOT NULL REFERENCES task (id) ON DELETE CASCADE,
++        tag_id bigint NOT NULL REFERENCES tag (id) ON DELETE RESTRICT,
++        PRIMARY KEY (task_id, tag_id)
++    )
++    """,
++)
++
++_DOWNGRADE = (
++    "DROP TABLE IF EXISTS task_tag",
++    "DROP TABLE IF EXISTS event",
++    "DROP TABLE IF EXISTS task",
++    "DROP TABLE IF EXISTS tag",
++    "DROP TABLE IF EXISTS state",
++)
++
++
++def upgrade() -> None:
++    for statement in _UPGRADE:
++        op.execute(statement)
++
++
++def downgrade() -> None:
++    for statement in _DOWNGRADE:
++        op.execute(statement)

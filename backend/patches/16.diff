@@ -1,0 +1,546 @@
+diff --git a/repository/__init__.py b/repository/__init__.py
+--- a/repository/__init__.py
++++ b/repository/__init__.py
+@@ -1,18 +1,21 @@
+-"""Хранение FlowTasks: список Task и полный журнал Event.
++"""Хранение FlowTasks: список Task, журнал Event и теги.
+ 
+-Единственное постоянное хранилище — файл ./data/data.json. После любого
+-изменения файл перезаписывается целиком. Если файла нет, хранилище пустое.
++Файл ./data/data.json остаётся реализацией для тестов и локального запуска
++без DATABASE_URL. Если адрес PostgreSQL задан, приложение пишет в базу:
++задачи, журнал и привязки тегов.
+ 
+ Слой не решает, какой переход допустим, и не считает метрики.
+-Он сохраняет задачи и дописывает события, которые ему передал домен.
++Он сохраняет задачи, события и теги, которые ему передал домен.
+ """
+ 
+ from repository.exceptions import LockTimeoutError, SnapshotParseError, StorageError
+ from repository.json_store import JsonFileRepository
++from repository.postgres_store import PostgresTaskRepository
+ 
+ __all__ = [
+     "JsonFileRepository",
+     "LockTimeoutError",
++    "PostgresTaskRepository",
+     "SnapshotParseError",
+     "StorageError",
+ ]
+diff --git a/repository/postgres_store.py b/repository/postgres_store.py
+new file mode 100644
+--- /dev/null
++++ b/repository/postgres_store.py
+@@ -0,0 +1,299 @@
++"""Хранилище Task, Event и тегов в PostgreSQL."""
++
++from __future__ import annotations
++
++from datetime import UTC, datetime
++
++from sqlalchemy import create_engine, text
++from sqlalchemy.engine import Connection, Engine
++from sqlalchemy.exc import IntegrityError
++
++from domain.event import Event
++from domain.repository import CommitFn
++from domain.task import Task
++from repository.exceptions import StorageError
++
++
++def driver_url(url: str) -> str:
++    if url.startswith("postgresql+psycopg://"):
++        return url
++    if url.startswith("postgres://"):
++        url = "postgresql://" + url.removeprefix("postgres://")
++    if url.startswith("postgresql://"):
++        return "postgresql+psycopg://" + url.removeprefix("postgresql://")
++    return url
++
++
++def _from_iso(value: str) -> datetime:
++    text_value = value[:-1] + "+00:00" if value.endswith("Z") else value
++    return datetime.fromisoformat(text_value)
++
++
++def _to_iso(value: datetime) -> str:
++    if value.tzinfo is None:
++        value = value.replace(tzinfo=UTC)
++    moment = value.astimezone(UTC)
++    millis = moment.microsecond // 1000
++    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{millis:03d}Z"
++
++
++class PostgresTaskRepository:
++    """TaskRepository поверх таблиц state, task, event, tag и task_tag."""
++
++    def __init__(self, database_url: str, *, schema: str | None = None) -> None:
++        connect_args: dict[str, str] = {}
++        if schema is not None:
++            if not schema.isidentifier():
++                raise StorageError("некорректное имя схемы")
++            connect_args["options"] = f"-csearch_path={schema}"
++        connect_args.setdefault("connect_timeout", "5")
++        self.engine: Engine = create_engine(
++            driver_url(database_url),
++            connect_args=connect_args,
++            pool_pre_ping=True,
++        )
++
++    def close(self) -> None:
++        self.engine.dispose()
++
++    def bootstrap(self) -> None:
++        with self.engine.connect() as connection:
++            connection.execute(text("SELECT 1"))
++
++    def read_tasks(self) -> list[Task]:
++        with self.engine.connect() as connection:
++            return _read_tasks(connection)
++
++    def read_events(self) -> list[Event]:
++        with self.engine.connect() as connection:
++            return _read_events(connection)
++
++    def next_id(self) -> int:
++        with self.engine.connect() as connection:
++            return _read_next_id(connection)
++
++    def update(self, fn: CommitFn) -> None:
++        with self.engine.begin() as connection:
++            connection.execute(text("SELECT pg_advisory_xact_lock(872341)"))
++            tasks = _read_tasks(connection)
++            events = _read_events(connection)
++            next_id = _read_next_id(connection)
++            new_tasks, new_events, new_next_id = fn(list(tasks), list(events), next_id)
++            _sync_tasks(connection, list(new_tasks))
++            _sync_events(connection, list(events), list(new_events))
++            _set_next_id(connection, int(new_next_id))
++
++    def create_tag(self, name: str) -> int:
++        clean = name.strip()
++        if clean == "":
++            raise StorageError("пустое имя тега")
++        try:
++            with self.engine.begin() as connection:
++                row = connection.execute(
++                    text("INSERT INTO tag (name) VALUES (:name) RETURNING id"),
++                    {"name": clean},
++                ).one()
++        except IntegrityError as exc:
++            raise StorageError("тег с таким именем уже есть") from exc
++        return int(row.id)
++
++    def list_tags(self) -> list[tuple[int, str]]:
++        with self.engine.connect() as connection:
++            rows = connection.execute(text("SELECT id, name FROM tag ORDER BY name, id"))
++            return [(int(row.id), str(row.name)) for row in rows]
++
++    def read_task_tags(self, task_id: int) -> list[int]:
++        with self.engine.connect() as connection:
++            rows = connection.execute(
++                text(
++                    """
++                    SELECT task_tag.tag_id
++                    FROM task_tag
++                    JOIN tag ON tag.id = task_tag.tag_id
++                    WHERE task_tag.task_id = :task_id
++                    ORDER BY tag.name, tag.id
++                    """
++                ),
++                {"task_id": task_id},
++            )
++            return [int(row.tag_id) for row in rows]
++
++    def set_task_tags(self, task_id: int, tag_ids: list[int]) -> None:
++        if len(tag_ids) != len(set(tag_ids)):
++            raise StorageError("один и тот же тег передан дважды")
++        try:
++            with self.engine.begin() as connection:
++                found = connection.execute(
++                    text("SELECT 1 FROM task WHERE id = :id"),
++                    {"id": task_id},
++                ).first()
++                if found is None:
++                    raise StorageError("задача не найдена")
++                connection.execute(
++                    text("DELETE FROM task_tag WHERE task_id = :task_id"),
++                    {"task_id": task_id},
++                )
++                for tag_id in tag_ids:
++                    connection.execute(
++                        text(
++                            """
++                            INSERT INTO task_tag (task_id, tag_id)
++                            VALUES (:task_id, :tag_id)
++                            """
++                        ),
++                        {"task_id": task_id, "tag_id": tag_id},
++                    )
++        except IntegrityError as exc:
++            raise StorageError("нельзя привязать тег") from exc
++
++    def delete_tag(self, tag_id: int) -> None:
++        try:
++            with self.engine.begin() as connection:
++                result = connection.execute(
++                    text("DELETE FROM tag WHERE id = :id"),
++                    {"id": tag_id},
++                )
++                if result.rowcount == 0:
++                    raise StorageError("тег не найден")
++        except IntegrityError as exc:
++            raise StorageError("тег привязан к задаче") from exc
++
++
++def _read_tasks(connection: Connection) -> list[Task]:
++    rows = connection.execute(
++        text(
++            """
++            SELECT id, title, description, created_at, state, current_state_at
++            FROM task
++            ORDER BY id
++            """
++        )
++    )
++    return [
++        Task(
++            ID=int(row.id),
++            Title=str(row.title),
++            Description=str(row.description),
++            CreatedAt=_to_iso(row.created_at),
++            State=int(row.state),
++            CurrentStateAt=_to_iso(row.current_state_at),
++        )
++        for row in rows
++    ]
++
++
++def _read_events(connection: Connection) -> list[Event]:
++    rows = connection.execute(
++        text(
++            """
++            SELECT task_id, state_from, state_to, t AS event_time
++            FROM event
++            ORDER BY id
++            """
++        )
++    )
++    return [
++        Event(
++            TaskID=int(row.task_id),
++            StateFrom=int(row.state_from),
++            StateTo=int(row.state_to),
++            T=_to_iso(row.event_time),
++        )
++        for row in rows
++    ]
++
++
++def _read_next_id(connection: Connection) -> int:
++    row = connection.execute(text("SELECT last_value, is_called FROM task_id_seq")).one()
++    last_value = int(row.last_value)
++    if row.is_called:
++        return last_value + 1
++    return last_value
++
++
++def _set_next_id(connection: Connection, next_id: int) -> None:
++    connection.execute(
++        text("SELECT setval('task_id_seq', :next_id, false)"),
++        {"next_id": next_id},
++    )
++
++
++def _sync_tasks(connection: Connection, tasks: list[Task]) -> None:
++    current_ids = {int(row.id) for row in connection.execute(text("SELECT id FROM task"))}
++    new_ids = {task.ID for task in tasks}
++    for gone in current_ids - new_ids:
++        connection.execute(text("DELETE FROM task WHERE id = :id"), {"id": gone})
++    for task in tasks:
++        params = {
++            "id": task.ID,
++            "title": task.Title,
++            "description": task.Description,
++            "created_at": _from_iso(task.CreatedAt),
++            "state": task.State,
++            "current_state_at": _from_iso(task.CurrentStateAt),
++        }
++        if task.ID in current_ids:
++            connection.execute(
++                text(
++                    """
++                    UPDATE task
++                    SET title = :title,
++                        description = :description,
++                        created_at = :created_at,
++                        state = :state,
++                        current_state_at = :current_state_at
++                    WHERE id = :id
++                    """
++                ),
++                params,
++            )
++        else:
++            connection.execute(
++                text(
++                    """
++                    INSERT INTO task (
++                        id, title, description, created_at, state, current_state_at
++                    )
++                    OVERRIDING SYSTEM VALUE
++                    VALUES (
++                        :id, :title, :description, :created_at, :state, :current_state_at
++                    )
++                    """
++                ),
++                params,
++            )
++
++
++def _same_event(stored: Event, incoming: Event) -> bool:
++    return (
++        stored.TaskID == incoming.TaskID
++        and stored.StateFrom == incoming.StateFrom
++        and stored.StateTo == incoming.StateTo
++        and stored.T == _to_iso(_from_iso(incoming.T))
++    )
++
++
++def _sync_events(connection: Connection, stored: list[Event], events: list[Event]) -> None:
++    prefix = len(stored) <= len(events) and all(
++        _same_event(old, new) for old, new in zip(stored, events, strict=False)
++    )
++    if prefix:
++        fresh = events[len(stored) :]
++    else:
++        connection.execute(text("DELETE FROM event"))
++        fresh = events
++    for event in fresh:
++        connection.execute(
++            text(
++                """
++                INSERT INTO event (task_id, state_from, state_to, t)
++                VALUES (:task_id, :state_from, :state_to, :t)
++                """
++            ),
++            {
++                "task_id": event.TaskID,
++                "state_from": event.StateFrom,
++                "state_to": event.StateTo,
++                "t": _from_iso(event.T),
++            },
++        )
+diff --git a/api/app.py b/api/app.py
+--- a/api/app.py
++++ b/api/app.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from pathlib import Path
+ 
+ from fastapi import FastAPI
+@@ -11,13 +12,19 @@
+ from api.routes import router
+ from domain.service import TaskService
+ from repository.json_store import JsonFileRepository
++from repository.postgres_store import PostgresTaskRepository
+ 
+ 
+ def create_app(data_dir: Path | str | None = None) -> FastAPI:
+-    """Приложение с одним TaskService и файловым репозиторием."""
++    """TaskService поверх PostgreSQL, если задан DATABASE_URL, иначе файл."""
+     upgrade_database()
+-    root = Path("data") if data_dir is None else Path(data_dir)
+-    service = TaskService(JsonFileRepository(root))
++    database_url = os.environ.get("DATABASE_URL", "").strip()
++    if database_url:
++        repository = PostgresTaskRepository(database_url)
++    else:
++        root = Path("data") if data_dir is None else Path(data_dir)
++        repository = JsonFileRepository(root)
++    service = TaskService(repository)
+     app = FastAPI(title="FlowTasks", version="0.1.0")
+     app.state.service = service
+     register_exception_handlers(app)
+diff --git a/tests/test_repository.py b/tests/test_repository.py
+--- a/tests/test_repository.py
++++ b/tests/test_repository.py
+@@ -15,6 +15,7 @@
+ from domain.task import Task
+ from repository.exceptions import LockTimeoutError, SnapshotParseError, StorageError
+ from repository.json_store import JsonFileRepository, parse_snapshot, serialize_snapshot
++from repository.postgres_store import PostgresTaskRepository
+ from repository.snapshot import Snapshot, empty_snapshot
+ 
+ 
+@@ -278,3 +279,167 @@
+     repo = JsonFileRepository(nested)
+     repo.load_initial()
+     assert nested.is_dir()
++
++
++def _postgres_url() -> str:
++    url = os.environ.get("DATABASE_URL", "").strip()
++    if not url:
++        url = "postgresql://flowtasks:flowtasks@127.0.0.1:5432/flowtasks"
++    return url.replace("@db:", "@127.0.0.1:")
++
++
++@pytest.fixture
++def pg_repo():
++    import importlib.util
++    from uuid import uuid4
++
++    from sqlalchemy import create_engine, text
++    from sqlalchemy.exc import OperationalError
++
++    from repository.postgres_store import driver_url
++
++    schema_path = (
++        Path(__file__).resolve().parents[1] / "migrations" / "versions" / "0001_base_schema.py"
++    )
++    spec = importlib.util.spec_from_file_location("base_schema", schema_path)
++    if spec is None or spec.loader is None:
++        raise RuntimeError("не найдена базовая миграция")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    upgrade_sql = module._UPGRADE
++
++    schema = "t_" + uuid4().hex
++    admin = create_engine(
++        driver_url(_postgres_url()),
++        isolation_level="AUTOCOMMIT",
++        connect_args={"connect_timeout": "5"},
++    )
++    try:
++        with admin.connect() as connection:
++            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
++    except OperationalError as exc:
++        admin.dispose()
++        pytest.skip(f"PostgreSQL недоступен: {exc}")
++    repo = PostgresTaskRepository(_postgres_url(), schema=schema)
++    try:
++        with repo.engine.begin() as connection:
++            for statement in upgrade_sql:
++                connection.execute(text(statement))
++        yield repo
++    finally:
++        repo.close()
++        with admin.connect() as connection:
++            connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
++        admin.dispose()
++
++
++def _remember_task(tasks: list[Task], events: list[Event], next_id: int, title: str):
++    task = Task(
++        ID=next_id,
++        Title=title,
++        Description="",
++        CreatedAt="2026-11-18T12:00:00.000Z",
++        State=1,
++        CurrentStateAt="2026-11-18T12:00:00.000Z",
++    )
++    event = Event(TaskID=next_id, StateFrom=0, StateTo=1, T=task.CreatedAt)
++    return [*tasks, task], [*events, event], next_id + 1
++
++
++def test_postgres_repository_satisfies_protocol(pg_repo: PostgresTaskRepository) -> None:
++    assert isinstance(pg_repo, TaskRepository)
++
++
++def test_postgres_task_roundtrip_and_next_id(pg_repo: PostgresTaskRepository) -> None:
++    assert pg_repo.next_id() == 1
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "Одна"))
++    assert pg_repo.next_id() == 2
++    assert pg_repo.read_tasks()[0].Title == "Одна"
++    assert pg_repo.read_task_tags(1) == []
++
++
++def test_task_accepts_zero_one_or_many_tags(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.update(
++        lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "С тегами")
++    )
++    assert pg_repo.read_task_tags(1) == []
++    only = pg_repo.create_tag("solo")
++    pg_repo.set_task_tags(1, [only])
++    assert pg_repo.read_task_tags(1) == [only]
++    extra = pg_repo.create_tag("extra")
++    pg_repo.set_task_tags(1, [extra, only])
++    assert pg_repo.read_task_tags(1) == [extra, only]
++    assert len(pg_repo.read_events()) == 1
++
++
++def test_same_tag_cannot_be_attached_twice(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "Пара"))
++    tag_id = pg_repo.create_tag("once")
++    pg_repo.set_task_tags(1, [tag_id])
++    with pytest.raises(StorageError):
++        pg_repo.set_task_tags(1, [tag_id, tag_id])
++    assert pg_repo.read_task_tags(1) == [tag_id]
++
++
++def test_tag_name_is_unique_and_not_blank(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.create_tag("  имя  ")
++    with pytest.raises(StorageError):
++        pg_repo.create_tag("имя")
++    with pytest.raises(StorageError):
++        pg_repo.create_tag("   ")
++    assert pg_repo.list_tags() == [(1, "имя")]
++
++
++def test_one_tag_can_mark_several_tasks(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "A"))
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "B"))
++    tag_id = pg_repo.create_tag("общий")
++    pg_repo.set_task_tags(1, [tag_id])
++    pg_repo.set_task_tags(2, [tag_id])
++    assert pg_repo.read_task_tags(1) == [tag_id]
++    assert pg_repo.read_task_tags(2) == [tag_id]
++
++
++def test_replacing_tags_drops_the_previous_set(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "Смена"))
++    first = pg_repo.create_tag("первый")
++    second = pg_repo.create_tag("второй")
++    pg_repo.set_task_tags(1, [first])
++    pg_repo.set_task_tags(1, [second])
++    assert pg_repo.read_task_tags(1) == [second]
++
++
++def test_unknown_tag_does_not_change_existing_links(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "Чужой"))
++    tag_id = pg_repo.create_tag("свой")
++    pg_repo.set_task_tags(1, [tag_id])
++    with pytest.raises(StorageError):
++        pg_repo.set_task_tags(1, [tag_id, 999])
++    assert pg_repo.read_task_tags(1) == [tag_id]
++
++
++def test_delete_task_keeps_tag_and_journal(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "Удалить"))
++    tag_id = pg_repo.create_tag("живёт")
++    pg_repo.set_task_tags(1, [tag_id])
++
++    def drop(tasks: list[Task], events: list[Event], next_id: int):
++        event = Event(TaskID=1, StateFrom=1, StateTo=0, T="2026-11-18T13:00:00.000Z")
++        return [], [*events, event], next_id
++
++    pg_repo.update(drop)
++    assert pg_repo.read_tasks() == []
++    assert [event.StateTo for event in pg_repo.read_events()] == [1, 0]
++    assert pg_repo.list_tags() == [(tag_id, "живёт")]
++    assert pg_repo.read_task_tags(1) == []
++    pg_repo.delete_tag(tag_id)
++    assert pg_repo.list_tags() == []
++
++
++def test_used_tag_cannot_be_deleted(pg_repo: PostgresTaskRepository) -> None:
++    pg_repo.update(lambda tasks, events, next_id: _remember_task(tasks, events, next_id, "Держит"))
++    tag_id = pg_repo.create_tag("занят")
++    pg_repo.set_task_tags(1, [tag_id])
++    with pytest.raises(StorageError):
++        pg_repo.delete_tag(tag_id)
++    assert pg_repo.list_tags() == [(tag_id, "занят")]

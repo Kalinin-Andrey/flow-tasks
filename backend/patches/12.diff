@@ -1,0 +1,107 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,6 @@
+ # FlowTasks
++
++## Что это за проект
+ 
+ Локальный мини-канбан со статистикой потока. Приложение ведёт задачи,
+ журнал их переходов и три метрики потока: Cycle Time, Lead Time и Throughput.
+@@ -79,7 +81,7 @@
+ с `StateTo != 0`. Поля `State` и `CurrentStateAt` обязаны совпадать с этой
+ проекцией. Метрики читают журнал, а не «живые» поля задачи в обход него.
+ 
+-## Что делает система
++## Основные возможности
+ 
+ Создание. Тело запроса содержит `Title` и, при необходимости, `Description`.
+ `State` становится Backlog, оба времени — текущий момент UTC, пишется событие
+@@ -277,27 +279,58 @@
+ Корень репозитория стоит на `PYTHONPATH` (`pythonpath` в `pyproject.toml`),
+ поэтому импорты имеют вид `domain`, `api`, `repository`, `pkg`.
+ 
+-## Стек и запуск
++## Стек
+ 
+ - Python 3.12 (нижняя граница образа и интерпретатора — 3.12.0, ветка 3.12)
+ - FastAPI, Pydantic v2, uvicorn — версии закреплены в `pyproject.toml` и `requirements.txt`
+ - pytest и httpx2 — для тестов API (`starlette.testclient`)
+ - ruff — линтер (`ruff check api domain repository pkg tests`)
+ 
+-Зависимости объявлены в `pyproject.toml`. Локально:
++Зависимости объявлены в `pyproject.toml`.
++
++## Как запустить локально
++
++Из корня репозитория, интерпретатор Python 3.12:
+ 
+ ```bash
+ pip install -e ".[dev]"
+-pytest
+-ruff check api domain repository pkg tests
+-```
+-
+-Образ: [`docker/Dockerfile`](docker/Dockerfile). Сборка из корня репозитория,
+-порт 8000, каталог `./data` монтируется в `/app/data`, чтобы `data.json`
+-пережил пересоздание контейнера. Процесс в контейнере работает не от root.
+-Проверка живости — `GET /metrics`.
++uvicorn api.app:create_app --factory --host 127.0.0.1 --port 8000
++```
++
++Сервер доступен на `http://localhost:8000`. Дашборд — `GET /`.
++Контракт HTTP — [`doc/openapi.yaml`](doc/openapi.yaml).
++Данные пишутся в `./data/data.json`. Если файла нет, списки задач и событий
++пусты, следующий `ID` равен 1.
++
++Тот же сервер можно поднять из образа [`docker/Dockerfile`](docker/Dockerfile).
++Сборка идёт из корня репозитория, порт 8000. Каталог `./data` монтируется
++в `/app/data`, чтобы `data.json` пережил пересоздание контейнера.
++Процесс в контейнере работает не от root. Проверка живости — `GET /metrics`.
+ 
+ ```bash
+ docker build -f docker/Dockerfile -t flowtasks .
+ docker run --rm -p 8000:8000 -v "%CD%/data:/app/data" flowtasks
+ ```
++
++Проверки без поднятого сервера:
++
++```bash
++pytest
++ruff check api domain repository pkg tests
++```
++
++## Как понять, что проект работает корректно
++
++- `pytest` из корня репозитория завершается без ошибок. Состав проверок —
++  [`doc/testing.md`](doc/testing.md): домен, хранилище и API.
++- `ruff check api domain repository pkg tests` не сообщает замечаний.
++- `GET /metrics` отвечает `200`. В теле поля `CycleTime`, `LeadTime` и
++  `Throughput`. На пустом журнале все три числа равны нулю.
++- Дашборд `GET /` показывает те же цифры и те же задачи, что `GET /metrics`
++  и `GET /tasks`.
++- `POST /tasks` с непустым `Title` отвечает `201`. Задача есть в списке,
++  на дашборде и в `data/data.json`. После остановки и нового запуска
++  те же задачи и журнал читаются снова.
++- Некорректный ввод отвечает `400` и кодом `invalid_*`. Неизвестная или
++  уже удалённая задача — `404` и `not_found`. Недопустимый переход,
++  в том числе из Done, — `409` и `invalid_transition`.
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+new file mode 100644
+--- /dev/null
++++ b/CHANGELOG.md
+@@ -0,0 +1,14 @@
++# Changelog
++
++## Оптимизация расчёта метрик
++
++Расчёт Cycle Time, Lead Time и Throughput перестал читать журнал событий три раза.
++
++- В `domain/metrics.py` все три числа собираются за один проход по журналу.
++- Метка времени нужного события разбирается один раз. Раньше переход в Done
++  разбирался отдельно для Cycle Time, для Lead Time и для Throughput.
++- Смысл чисел не изменился. Cycle Time — среднее время от входа в InProgress
++  до Done. Lead Time — среднее от создания задачи до Done. Если таких задач
++  нет, среднее равно 0. Throughput — число событий Done за последние 7 суток;
++  повторный переход в Done тоже считается.
++- Так длинный журнал не обрабатывается повторно для каждого показателя.

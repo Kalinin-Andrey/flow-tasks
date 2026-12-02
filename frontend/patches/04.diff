@@ -1,0 +1,408 @@
+diff --git a/frontend/src/api/http.ts b/frontend/src/api/http.ts
+--- a/frontend/src/api/http.ts
++++ b/frontend/src/api/http.ts
+@@ -1,5 +1,5 @@
+-import type { ApiErrorBody, ApiErrorCode } from '../types/error.ts'
+ import { clearToken, readToken } from '../auth/token.ts'
++import type { ApiErrorBody, ApiErrorCode, ClientErrorCode } from '../types/error.ts'
+ 
+ const errorCodes = new Set<ApiErrorCode>([
+   'not_found',
+@@ -15,9 +15,9 @@
+ 
+ export class ApiError extends Error {
+   readonly status: number
+-  readonly code: ApiErrorCode
++  readonly code: ClientErrorCode
+ 
+-  constructor(status: number, code: ApiErrorCode, message: string) {
++  constructor(status: number, code: ClientErrorCode, message: string) {
+     super(message)
+     this.name = 'ApiError'
+     this.status = status
+@@ -42,6 +42,15 @@
+   )
+ }
+ 
++function readPayload(text: string): unknown {
++  if (text === '') return null
++  try {
++    return JSON.parse(text) as unknown
++  } catch {
++    return null
++  }
++}
++
+ function redirectToLogin(): void {
+   if (window.location.pathname.startsWith('/login')) return
+   window.location.assign('/login')
+@@ -56,19 +65,26 @@
+   const token = readToken()
+   if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`)
+ 
+-  const response = await fetch(`${apiBase()}${path}`, { ...init, headers })
++  let response: Response
++  try {
++    response = await fetch(`${apiBase()}${path}`, { ...init, headers })
++  } catch {
++    throw new ApiError(0, 'network', 'Нет связи с сервером')
++  }
+   if (response.status === 401) {
+     clearToken()
+     redirectToLogin()
+-    throw new ApiError(401, 'invalid_body', 'Нужна авторизация')
++    throw new ApiError(401, 'unauthorized', 'Нужна авторизация')
+   }
+   if (response.status === 204) return undefined as T
+ 
+-  const text = await response.text()
+-  const payload: unknown = text === '' ? null : JSON.parse(text)
++  const payload = readPayload(await response.text())
+   if (!response.ok) {
+     if (isErrorBody(payload)) throw new ApiError(response.status, payload.error, payload.message)
+-    throw new ApiError(response.status, 'invalid_body', response.statusText || 'Ошибка запроса')
++    throw new ApiError(response.status, 'invalid_body', 'Ошибка запроса')
++  }
++  if (payload === null && response.headers.get('content-type')?.includes('application/json')) {
++    throw new ApiError(response.status, 'invalid_body', 'Сервер вернул не JSON')
+   }
+   return payload as T
+ }
+diff --git a/frontend/src/api/queries.ts b/frontend/src/api/queries.ts
+--- a/frontend/src/api/queries.ts
++++ b/frontend/src/api/queries.ts
+@@ -1,22 +1,27 @@
+ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+ import { clearPriority, writePriority } from '../priority/storage.ts'
++import type { StatusFilter } from '../types/filters.ts'
+ import type { Priority } from '../types/priority.ts'
+-import type { TaskState } from '../types/task.ts'
+ import { getMetrics } from './metrics.ts'
+ import { createTask, deleteTask, listTasks, transitionTask, updateTask } from './tasks.ts'
+ 
+-export type StatusFilter = TaskState | 'all'
++export const pageSize = 20
+ 
+ export const metricsKey = ['metrics'] as const
+ 
+-export function tasksKey(status: StatusFilter) {
+-  return ['tasks', status] as const
++export function tasksKey(status: StatusFilter, offset?: number) {
++  if (offset === undefined) return ['tasks', status, 'all'] as const
++  return ['tasks', status, 'page', offset] as const
+ }
+ 
+-export function useTasks(status: StatusFilter) {
++export function useTasks(status: StatusFilter, offset?: number) {
+   return useQuery({
+-    queryKey: tasksKey(status),
+-    queryFn: () => listTasks(status === 'all' ? undefined : { state: status }),
++    queryKey: tasksKey(status, offset),
++    queryFn: () =>
++      listTasks({
++        ...(status === 'all' ? {} : { state: status }),
++        ...(offset === undefined ? {} : { limit: pageSize, offset }),
++      }),
+   })
+ }
+ 
+diff --git a/frontend/src/components/tasks/TaskFilters.tsx b/frontend/src/components/tasks/TaskFilters.tsx
+--- a/frontend/src/components/tasks/TaskFilters.tsx
++++ b/frontend/src/components/tasks/TaskFilters.tsx
+@@ -1,8 +1,6 @@
+-import type { StatusFilter } from '../../api/queries.ts'
+-import { Priority, priorityLabels, type Priority as PriorityValue } from '../../types/priority.ts'
++import type { PriorityFilter, StatusFilter } from '../../types/filters.ts'
++import { Priority, priorityLabels } from '../../types/priority.ts'
+ import { TaskState } from '../../types/task.ts'
+-
+-export type PriorityFilter = PriorityValue | 'all'
+ 
+ type TaskFiltersProps = {
+   status: StatusFilter
+diff --git a/frontend/src/components/tasks/TaskForm.tsx b/frontend/src/components/tasks/TaskForm.tsx
+--- a/frontend/src/components/tasks/TaskForm.tsx
++++ b/frontend/src/components/tasks/TaskForm.tsx
+@@ -1,5 +1,5 @@
+ import { useState, type FormEvent } from 'react'
+-import { Priority, priorityLabels, type Priority as PriorityValue } from '../../types/priority.ts'
++import { Priority, isPriority, priorityLabels, type Priority as PriorityValue } from '../../types/priority.ts'
+ import { Button } from '../ui/Button.tsx'
+ import { Stack } from '../ui/Stack.tsx'
+ import { TextArea } from '../ui/TextArea.tsx'
+@@ -50,7 +50,9 @@
+           <select
+             className="field__control"
+             value={priority}
+-            onChange={(event) => setPriority(event.target.value as PriorityValue)}
++            onChange={(event) => {
++              if (isPriority(event.target.value)) setPriority(event.target.value)
++            }}
+           >
+             {Object.values(Priority).map((value) => (
+               <option key={value} value={value}>
+diff --git a/frontend/src/components/tasks/TaskList.tsx b/frontend/src/components/tasks/TaskList.tsx
+--- a/frontend/src/components/tasks/TaskList.tsx
++++ b/frontend/src/components/tasks/TaskList.tsx
+@@ -7,10 +7,11 @@
+   priorityOf: (taskId: number) => Priority
+   onEdit: (task: Task) => void
+   onDelete: (task: Task) => void
++  emptyLabel?: string
+ }
+ 
+-export function TaskList({ tasks, priorityOf, onEdit, onDelete }: TaskListProps) {
+-  if (tasks.length === 0) return <p className="empty">Задач нет</p>
++export function TaskList({ tasks, priorityOf, onEdit, onDelete, emptyLabel = 'Задач нет' }: TaskListProps) {
++  if (tasks.length === 0) return <p className="empty">{emptyLabel}</p>
+   return (
+     <div className="stack stack--sm">
+       {tasks.map((task) => (
+diff --git a/frontend/src/pages/DashboardPage.tsx b/frontend/src/pages/DashboardPage.tsx
+--- a/frontend/src/pages/DashboardPage.tsx
++++ b/frontend/src/pages/DashboardPage.tsx
+@@ -1,23 +1,18 @@
+-import { useState } from 'react'
++import { useMemo, useState } from 'react'
+ import { useNavigate } from 'react-router'
+-import { ApiError } from '../api/http.ts'
++import { errorText } from '../api/error-text.ts'
+ import { useDeleteTask, useMetrics, useTasks, useTransitionTask } from '../api/queries.ts'
+ import { AppShell } from '../components/layout/AppShell.tsx'
+ import { TaskCard } from '../components/tasks/TaskCard.tsx'
+ import { readPriority } from '../priority/storage.ts'
+ import { canMove, formatDuration } from '../tasks/flow.ts'
+-import { TaskState, type TaskState as TaskStateValue, type Task } from '../types/task.ts'
++import { TaskState, type Task } from '../types/task.ts'
+ 
+-const columns: Array<{ state: TaskStateValue; title: string }> = [
++const columns = [
+   { state: TaskState.Backlog, title: 'Backlog' },
+   { state: TaskState.InProgress, title: 'InProgress' },
+   { state: TaskState.Done, title: 'Done' },
+-]
+-
+-function errorText(error: unknown): string {
+-  if (error instanceof ApiError) return error.message
+-  return 'Не удалось выполнить запрос'
+-}
++] as const
+ 
+ export function DashboardPage() {
+   const navigate = useNavigate()
+@@ -26,8 +21,14 @@
+   const move = useTransitionTask()
+   const removeTask = useDeleteTask()
+   const [dragging, setDragging] = useState<Task | null>(null)
+-
+   const rows = tasks.data ?? []
++  const grouped = useMemo(() => {
++    const byState = new Map<Task['State'], Task[]>()
++    for (const column of columns) byState.set(column.state, [])
++    for (const task of tasks.data ?? []) byState.get(task.State)?.push(task)
++    return byState
++  }, [tasks.data])
++  const failure = tasks.error ?? metrics.error ?? move.error ?? removeTask.error
+ 
+   return (
+     <AppShell wide>
+@@ -48,12 +49,11 @@
+             <strong>{metrics.isSuccess ? metrics.data.Throughput : '—'}</strong>
+           </article>
+         </section>
+-        {tasks.isPending ? <p className="muted">Загрузка…</p> : null}
+-        {tasks.error ? <p className="error">{errorText(tasks.error)}</p> : null}
+-        {move.error ? <p className="error">{errorText(move.error)}</p> : null}
++        {tasks.isPending || metrics.isPending ? <p className="muted">Загрузка…</p> : null}
++        {failure ? <p className="error">{errorText(failure)}</p> : null}
+         <div className="board">
+           {columns.map((column) => {
+-            const columnTasks = rows.filter((task) => task.State === column.state)
++            const columnTasks = grouped.get(column.state) ?? []
+             const accepts = dragging !== null && canMove(dragging.State, column.state)
+             return (
+               <section
+@@ -68,7 +68,7 @@
+                   const id = Number(event.dataTransfer.getData('text/plain'))
+                   const task = rows.find((item) => item.ID === id)
+                   setDragging(null)
+-                  if (!task || !canMove(task.State, column.state)) return
++                  if (!Number.isInteger(id) || !task || !canMove(task.State, column.state)) return
+                   move.mutate(task.ID)
+                 }}
+               >
+diff --git a/frontend/src/pages/LoginPage.tsx b/frontend/src/pages/LoginPage.tsx
+--- a/frontend/src/pages/LoginPage.tsx
++++ b/frontend/src/pages/LoginPage.tsx
+@@ -31,6 +31,10 @@
+                 setError('Логин и пароль не заданы в окружении')
+                 return
+               }
++              if (!loginName.trim() || !password) {
++                setError('Введите логин и пароль')
++                return
++              }
+               const ok = login(loginName.trim(), password)
+               if (!ok) setError('Неверный логин или пароль')
+             }}
+diff --git a/frontend/src/pages/TasksPage.tsx b/frontend/src/pages/TasksPage.tsx
+--- a/frontend/src/pages/TasksPage.tsx
++++ b/frontend/src/pages/TasksPage.tsx
+@@ -1,38 +1,40 @@
+-import { useMemo, useState } from 'react'
++import { useState } from 'react'
+ import { useSearchParams } from 'react-router'
+-import { ApiError } from '../api/http.ts'
+-import { useCreateTask, useDeleteTask, useTasks, useUpdateTask, type StatusFilter } from '../api/queries.ts'
++import { errorText } from '../api/error-text.ts'
++import { pageSize, useCreateTask, useDeleteTask, useTasks, useUpdateTask } from '../api/queries.ts'
+ import { AppShell } from '../components/layout/AppShell.tsx'
++import { TaskFilters } from '../components/tasks/TaskFilters.tsx'
++import { TaskForm } from '../components/tasks/TaskForm.tsx'
++import { TaskList } from '../components/tasks/TaskList.tsx'
++import { Button } from '../components/ui/Button.tsx'
+ import { Card } from '../components/ui/Card.tsx'
+ import { Stack } from '../components/ui/Stack.tsx'
+-import { TaskFilters, type PriorityFilter } from '../components/tasks/TaskFilters.tsx'
+-import { TaskForm } from '../components/tasks/TaskForm.tsx'
+-import { TaskList } from '../components/tasks/TaskList.tsx'
+ import { readPriority } from '../priority/storage.ts'
++import type { PriorityFilter, StatusFilter } from '../types/filters.ts'
+ import type { Task } from '../types/task.ts'
+-
+-function errorText(error: unknown): string {
+-  if (error instanceof ApiError) return error.message
+-  return 'Не удалось выполнить запрос'
+-}
+ 
+ export function TasksPage() {
+   const [params, setParams] = useSearchParams()
+   const [status, setStatus] = useState<StatusFilter>('all')
+   const [priority, setPriority] = useState<PriorityFilter>('all')
+-  const tasks = useTasks(status)
++  const [offset, setOffset] = useState(0)
++  const [createKey, setCreateKey] = useState(0)
++  const tasks = useTasks(status, offset)
+   const createTask = useCreateTask()
+   const updateTask = useUpdateTask()
+   const removeTask = useDeleteTask()
+ 
+   const editId = Number(params.get('edit'))
+   const editing = tasks.data?.find((task) => task.ID === editId)
++  const rows = tasks.data ?? []
++  const visible = priority === 'all' ? rows : rows.filter((task) => readPriority(task.ID) === priority)
++  const page = offset / pageSize + 1
++  const hasNext = rows.length === pageSize
+ 
+-  const visible = useMemo(() => {
+-    const rows = tasks.data ?? []
+-    if (priority === 'all') return rows
+-    return rows.filter((task) => readPriority(task.ID) === priority)
+-  }, [tasks.data, priority])
++  const changeStatus = (next: StatusFilter) => {
++    setStatus(next)
++    setOffset(0)
++  }
+ 
+   const closeEdit = () => {
+     const next = new URLSearchParams(params)
+@@ -46,17 +48,23 @@
+   }
+ 
+   const failure = tasks.error ?? createTask.error ?? updateTask.error ?? removeTask.error
++  const emptyLabel =
++    rows.length > 0 && visible.length === 0
++      ? 'На этой странице нет задач с таким приоритетом'
++      : 'Задач нет'
+ 
+   return (
+     <AppShell>
+       <main>
+         <h1>Список</h1>
+-        <p className="lede">Создание, правка текста и удаление. Статус берётся из API, приоритет хранится в браузере.</p>
++        <p className="lede">
++          Создание, правка текста и удаление. Статус берётся из API, приоритет хранится в браузере.
++        </p>
+         <Stack>
+-          <TaskFilters status={status} priority={priority} onStatus={setStatus} onPriority={setPriority} />
++          <TaskFilters status={status} priority={priority} onStatus={changeStatus} onPriority={setPriority} />
+           <Card title={editing ? 'Редактирование' : 'Новая задача'}>
+             <TaskForm
+-              key={editing ? editing.ID : 'new'}
++              key={editing ? editing.ID : `new-${createKey}`}
+               initial={
+                 editing
+                   ? {
+@@ -71,21 +79,33 @@
+               onCancel={editing ? closeEdit : undefined}
+               onSubmit={(draft) => {
+                 if (editing) {
+-                  updateTask.mutate(
+-                    { id: editing.ID, ...draft },
+-                    { onSuccess: closeEdit },
+-                  )
++                  updateTask.mutate({ id: editing.ID, ...draft }, { onSuccess: closeEdit })
+                   return
+                 }
+-                createTask.mutate(draft)
++                createTask.mutate(draft, { onSuccess: () => setCreateKey((value) => value + 1) })
+               }}
+             />
+           </Card>
+           {tasks.isPending ? <p className="muted">Загрузка…</p> : null}
+           {failure ? <p className="error">{errorText(failure)}</p> : null}
+           {tasks.isSuccess ? (
+-            <TaskList tasks={visible} priorityOf={readPriority} onEdit={(task) => setParams({ edit: String(task.ID) })} onDelete={remove} />
++            <TaskList
++              tasks={visible}
++              priorityOf={readPriority}
++              emptyLabel={emptyLabel}
++              onEdit={(task) => setParams({ edit: String(task.ID) })}
++              onDelete={remove}
++            />
+           ) : null}
++          <div className="row">
++            <Button variant="ghost" disabled={offset === 0 || tasks.isPending} onClick={() => setOffset((value) => value - pageSize)}>
++              Назад
++            </Button>
++            <span className="muted">Страница {page}</span>
++            <Button variant="ghost" disabled={!hasNext || tasks.isPending} onClick={() => setOffset((value) => value + pageSize)}>
++              Дальше
++            </Button>
++          </div>
+         </Stack>
+       </main>
+     </AppShell>
+diff --git a/frontend/src/types/error.ts b/frontend/src/types/error.ts
+--- a/frontend/src/types/error.ts
++++ b/frontend/src/types/error.ts
+@@ -9,6 +9,8 @@
+   | 'invalid_input'
+   | 'storage_error'
+ 
++export type ClientErrorCode = ApiErrorCode | 'unauthorized' | 'network'
++
+ export type ApiErrorBody = {
+   error: ApiErrorCode
+   message: string
+diff --git a/frontend/src/api/error-text.ts b/frontend/src/api/error-text.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/api/error-text.ts
+@@ -0,0 +1,6 @@
++import { ApiError } from './http.ts'
++
++export function errorText(error: unknown): string {
++  if (error instanceof ApiError) return error.message
++  return 'Не удалось выполнить запрос'
++}
+diff --git a/frontend/src/types/filters.ts b/frontend/src/types/filters.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/types/filters.ts
+@@ -0,0 +1,5 @@
++import type { Priority } from './priority.ts'
++import type { TaskState } from './task.ts'
++
++export type StatusFilter = TaskState | 'all'
++export type PriorityFilter = Priority | 'all'

@@ -1,0 +1,118 @@
+diff --git a/docker/Dockerfile b/docker/Dockerfile
+--- a/docker/Dockerfile
++++ b/docker/Dockerfile
+@@ -1,12 +1,13 @@
+-FROM python:3.12-slim
++# syntax=docker/dockerfile:1
++# Сборка пакета отдельно от рантайма: в финальный образ попадает только venv.
+ 
+-WORKDIR /app
++FROM python:3.12-alpine AS build
+ 
+-ENV PYTHONDONTWRITEBYTECODE=1 \
+-    PYTHONUNBUFFERED=1 \
+-    PYTHONPATH=/app
++WORKDIR /src
+ 
+-RUN useradd --create-home --uid 1000 appuser
++RUN python -m venv /opt/venv
++
++ENV PATH=/opt/venv/bin:$PATH
+ 
+ COPY pyproject.toml README.md requirements.txt ./
+ COPY api ./api
+@@ -14,7 +15,20 @@
+ COPY repository ./repository
+ COPY pkg ./pkg
+ 
+-RUN pip install --no-cache-dir . \
++RUN pip install --no-cache-dir .
++
++# Финальный образ — минимальный Python на Alpine. Процесс не root.
++FROM python:3.12-alpine
++
++ENV PYTHONDONTWRITEBYTECODE=1 \
++    PYTHONUNBUFFERED=1 \
++    PATH=/opt/venv/bin:$PATH
++
++WORKDIR /app
++
++COPY --from=build /opt/venv /opt/venv
++
++RUN adduser -D -u 1000 appuser \
+     && mkdir -p /app/data \
+     && chown -R appuser:appuser /app
+ 
+diff --git a/.gitignore b/.gitignore
+--- a/.gitignore
++++ b/.gitignore
+@@ -4,3 +4,4 @@
+ .venv/
+ venv/
+ data/data.json
++.env
+diff --git a/docker/docker-compose.local.yml b/docker/docker-compose.local.yml
+new file mode 100644
+--- /dev/null
++++ b/docker/docker-compose.local.yml
+@@ -0,0 +1,39 @@
++# Локальный запуск из корня репозитория:
++#   docker compose --env-file .env -f docker/docker-compose.local.yml up --build
++
++name: flowtasks
++
++services:
++  db:
++    image: postgres:16-alpine
++    environment:
++      POSTGRES_USER: ${POSTGRES_USER:-flowtasks}
++      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowtasks}
++      POSTGRES_DB: ${POSTGRES_DB:-flowtasks}
++    ports:
++      - "${POSTGRES_PORT:-5432}:5432"
++    volumes:
++      - flowtasks_pg:/var/lib/postgresql/data
++    healthcheck:
++      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flowtasks} -d ${POSTGRES_DB:-flowtasks}"]
++      interval: 5s
++      timeout: 3s
++      retries: 20
++
++  app:
++    build:
++      context: ..
++      dockerfile: docker/Dockerfile
++    ports:
++      - "8000:8000"
++    env_file:
++      - ../.env
++    depends_on:
++      db:
++        condition: service_healthy
++    volumes:
++      - flowtasks_data:/app/data
++
++volumes:
++  flowtasks_pg:
++  flowtasks_data:
+diff --git a/.env b/.env
+new file mode 100644
+--- /dev/null
++++ b/.env
+@@ -0,0 +1,5 @@
++POSTGRES_USER=flowtasks
++POSTGRES_PASSWORD=flowtasks
++POSTGRES_DB=flowtasks
++POSTGRES_PORT=5432
++DATABASE_URL=postgresql://flowtasks:flowtasks@db:5432/flowtasks
+diff --git a/.env.example b/.env.example
+new file mode 100644
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,6 @@
++# Скопируйте в .env. Значения ниже подходят для локального docker compose.
++POSTGRES_USER=flowtasks
++POSTGRES_PASSWORD=flowtasks
++POSTGRES_DB=flowtasks
++POSTGRES_PORT=5432
++DATABASE_URL=postgresql://flowtasks:flowtasks@db:5432/flowtasks

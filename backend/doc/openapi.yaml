@@ -1,0 +1,568 @@
+openapi: 3.1.0
+info:
+  title: FlowTasks
+  version: 0.1.0
+  summary: Локальный мини-канбан со статистикой потока.
+  description: |
+    HTTP API и одна HTML-страница. Пользователей и авторизации нет.
+
+    Задача создаётся в Backlog. Дальше допустимы только переходы
+    Backlog → InProgress и InProgress → Done. Целевое состояние клиент
+    не выбирает. Удаление пишет событие журнала и убирает задачу из списка;
+    повторное чтение и удаление дают 404.
+
+    Метрики считаются по журналу событий, включая события удалённых задач.
+    CSV содержит только живые задачи.
+
+    Поля задачи в JSON совпадают с заголовком CSV:
+    ID, Title, Description, CreatedAt, State, CurrentStateAt.
+    Время — ISO-8601 UTC с миллисекундами и суффиксом Z.
+servers:
+  - url: http://localhost:8000
+    description: Локальный контейнер
+tags:
+  - name: tasks
+    description: Задачи, которые ещё не удалены
+  - name: metrics
+    description: Метрики потока по журналу событий
+  - name: export
+    description: Выгрузка живых задач
+  - name: dashboard
+    description: Страница просмотра без изменений данных
+paths:
+  /:
+    get:
+      tags: [dashboard]
+      operationId: getDashboard
+      summary: HTML-дашборд
+      description: |
+        Одна страница. Создавать, править, переводить и удалять задачи
+        на ней нельзя.
+
+        Сверху показаны Cycle Time, Lead Time и Throughput — те же значения,
+        что у GET /metrics, — и ссылка на GET /tasks.csv.
+        Ниже три колонки по порядку статусов: Backlog, InProgress, Done.
+        В колонке карточки задач этого статуса: Title и, если Description
+        непустой, Description. Набор карточек совпадает с GET /tasks.
+      responses:
+        "200":
+          description: Страница дашборда
+          content:
+            text/html:
+              schema:
+                type: string
+  /tasks:
+    get:
+      tags: [tasks]
+      operationId: listTasks
+      summary: Список задач
+      description: |
+        Без параметров state и tag возвращает все неудалённые задачи.
+        state оставляет задачи этого состояния, tag — задачи с этим id тега.
+        Оба параметра вместе сужают список по состоянию и тегу сразу.
+        Порядок — по возрастанию ID. Удалённые задачи в список не входят.
+        Необязательные limit и offset режут уже отфильтрованный список:
+        сначала offset, затем не больше limit элементов. Без них список полный.
+      parameters:
+        - $ref: "#/components/parameters/StateQuery"
+        - $ref: "#/components/parameters/TagQuery"
+        - $ref: "#/components/parameters/LimitQuery"
+        - $ref: "#/components/parameters/OffsetQuery"
+      responses:
+        "200":
+          description: Список задач, возможно пустой
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Task"
+              example: []
+        "400":
+          $ref: "#/components/responses/ValidationError"
+    post:
+      tags: [tasks]
+      operationId: createTask
+      summary: Создать задачу
+      description: |
+        Принимает Title и необязательный Description.
+        State становится Backlog (1). CreatedAt и CurrentStateAt равны
+        текущему моменту UTC. ID назначает система.
+        В журнал пишется событие StateFrom = 0, StateTo = 1, T = CreatedAt.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TaskCreate"
+            example:
+              Title: Настроить репозиторий
+              Description: Скелет слоёв и OpenAPI
+      responses:
+        "201":
+          description: Созданная задача
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+              example:
+                ID: 1
+                Title: Настроить репозиторий
+                Description: Скелет слоёв и OpenAPI
+                CreatedAt: "2026-11-09T16:48:00.000Z"
+                State: 1
+                CurrentStateAt: "2026-11-09T16:48:00.000Z"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+  /tasks/done:
+    get:
+      tags: [tasks]
+      operationId: latestDoneTasks
+      summary: Топ-N последних Done
+      description: |
+        Задачи в состоянии Done (3). Сначала более поздний CurrentStateAt,
+        при равном времени — больший ID. limit обязателен и не меньше 1.
+      parameters:
+        - name: limit
+          in: query
+          required: true
+          description: Сколько последних Done вернуть. Минимум 1.
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: До limit задач, возможно пустой список
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Task"
+              example: []
+        "400":
+          $ref: "#/components/responses/ValidationError"
+  /tasks/{taskId}:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    get:
+      tags: [tasks]
+      operationId: getTask
+      summary: Одна задача
+      description: Удалённая задача не возвращается.
+      responses:
+        "200":
+          description: Задача
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+    patch:
+      tags: [tasks]
+      operationId: updateTask
+      summary: Изменить заголовок и описание
+      description: |
+        Меняются только переданные Title и Description.
+        ID, State, CreatedAt и CurrentStateAt не меняются.
+        Событие журнала не пишется.
+        Нужно хотя бы одно поле. Title, если передан, после trim должен быть непустым.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TaskUpdate"
+            examples:
+              titleOnly:
+                value:
+                  Title: Уточнённый заголовок
+              descriptionOnly:
+                value:
+                  Description: ""
+      responses:
+        "200":
+          description: Задача после правки текста
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      tags: [tasks]
+      operationId: deleteTask
+      summary: Удалить задачу
+      description: |
+        Убирает задачу из хранилища задач. События этой задачи остаются.
+        Дописывается событие StateFrom = State на момент удаления, StateTo = 0.
+        Повторное удаление того же ID — 404.
+      responses:
+        "204":
+          description: Задача удалена, тела нет
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+  /tasks/{taskId}/transition:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    post:
+      tags: [tasks]
+      operationId: transitionTask
+      summary: Перевести задачу в следующее состояние
+      description: |
+        Тела нет. Допустимы только Backlog → InProgress и InProgress → Done.
+        При успехе State и CurrentStateAt обновляются, в журнал пишется
+        событие фактического перехода, T равен новому CurrentStateAt.
+        Задача в Done и любой иной переход дают 409 invalid_transition.
+      responses:
+        "200":
+          description: Задача в новом состоянии
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+              example:
+                ID: 1
+                Title: Настроить репозиторий
+                Description: ""
+                CreatedAt: "2026-11-09T16:48:00.000Z"
+                State: 2
+                CurrentStateAt: "2026-11-09T17:00:00.000Z"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/InvalidTransition"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+  /start/{taskId}:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    post:
+      tags: [tasks]
+      operationId: startTask
+      summary: Начать задачу (Backlog → InProgress)
+      description: |
+        Обёртка над той же логикой, что POST /tasks/{taskId}/transition.
+        Тела нет. Из Backlog переводит в InProgress; иные состояния дают 409.
+      responses:
+        "200":
+          description: Задача в InProgress
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/InvalidTransition"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+  /complete/{taskId}:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    post:
+      tags: [tasks]
+      operationId: completeTask
+      summary: Завершить задачу (InProgress → Done)
+      description: |
+        Обёртка над той же логикой, что POST /tasks/{taskId}/transition.
+        Тела нет. Из InProgress переводит в Done; иные состояния дают 409.
+      responses:
+        "200":
+          description: Задача в Done
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/InvalidTransition"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+  /metrics:
+    get:
+      tags: [metrics]
+      operationId: getMetrics
+      summary: Метрики потока
+      description: |
+        Считаются по журналу событий, в том числе по удалённым задачам.
+
+        CycleTime — среднее арифметическое секунд между переходом в
+        InProgress и переходом в Done той же задачи. Учитываются только
+        задачи, у которых есть оба события. Иначе 0.
+
+        LeadTime — среднее арифметическое секунд между событием создания
+        (StateFrom = 0, StateTo = Backlog) и переходом в Done той же задачи.
+        Если завершённых задач нет — 0.
+
+        Throughput — число событий перехода в Done за скользящие 7 суток
+        назад от текущего момента UTC включительно (T >= now - 7 суток
+        и T <= now).
+      responses:
+        "200":
+          description: Три метрики
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Metrics"
+              examples:
+                empty:
+                  value:
+                    CycleTime: 0
+                    LeadTime: 0
+                    Throughput: 0
+                sample:
+                  value:
+                    CycleTime: 3600.5
+                    LeadTime: 86400
+                    Throughput: 2
+  /stats:
+    get:
+      tags: [metrics]
+      operationId: getStats
+      summary: Метрики потока (алиас GET /metrics)
+      description: |
+        То же тело и те же правила расчёта, что у GET /metrics.
+        Дублирует канонический путь для чеклистов и старых клиентов.
+      responses:
+        "200":
+          description: Три метрики
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Metrics"
+              examples:
+                empty:
+                  value:
+                    CycleTime: 0
+                    LeadTime: 0
+                    Throughput: 0
+                sample:
+                  value:
+                    CycleTime: 3600.5
+                    LeadTime: 86400
+                    Throughput: 2
+  /tasks.csv:
+    get:
+      tags: [export]
+      operationId: exportTasksCsv
+      summary: CSV живых задач
+      description: |
+        Те же неудалённые задачи, что GET /tasks без фильтра, в порядке
+        возрастания ID. Журнал и метрики не выгружаются.
+        Content-Type: text/csv; charset=utf-8.
+        Кодировка UTF-8 без BOM, записи разделены CRLF, после последней
+        записи тоже есть перевод строки. Если задач нет, в теле только
+        строка заголовка.
+        Поля с запятой, кавычкой или переводом строки экранируются по RFC 4180.
+      responses:
+        "200":
+          description: Файл задач
+          headers:
+            Content-Disposition:
+              description: Предлагаемое имя файла
+              schema:
+                type: string
+                const: 'attachment; filename="tasks.csv"'
+          content:
+            text/csv:
+              schema:
+                type: string
+                description: |
+                  Заголовок:
+                  ID,Title,Description,CreatedAt,State,CurrentStateAt
+              example: |
+                ID,Title,Description,CreatedAt,State,CurrentStateAt
+                1,Настроить репозиторий,,2026-11-09T16:48:00.000Z,1,2026-11-09T16:48:00.000Z
+components:
+  parameters:
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      description: ID задачи, целое >= 1. Нечисло и значение < 1 — 400, код invalid_task_id.
+      schema:
+        type: integer
+        minimum: 1
+    TagQuery:
+      name: tag
+      in: query
+      required: false
+      description: |
+        Фильтр по id тега. Задача попадает в список, если этот тег к ней привязан.
+        Минимум 1. 0 и отрицательные — 400.
+      schema:
+        type: integer
+        minimum: 1
+    StateQuery:
+      name: state
+      in: query
+      required: false
+      description: |
+        Фильтр по State. Допустимы только 1 (Backlog), 2 (InProgress)
+        и 3 (Done). Иное значение — 400.
+      schema:
+        type: integer
+        enum: [1, 2, 3]
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Сколько задач вернуть после фильтра и сортировки. Минимум 1. 0 и отрицательные — 400.
+      schema:
+        type: integer
+        minimum: 1
+    OffsetQuery:
+      name: offset
+      in: query
+      required: false
+      description: Сколько задач пропустить от начала отфильтрованного списка. Минимум 0.
+      schema:
+        type: integer
+        minimum: 0
+  schemas:
+    State:
+      type: integer
+      enum: [1, 2, 3]
+      description: |
+        1 — Backlog, 2 — InProgress, 3 — Done.
+        0 состоянием задачи не является.
+    Task:
+      type: object
+      additionalProperties: false
+      required: [ID, Title, Description, CreatedAt, State, CurrentStateAt]
+      properties:
+        ID:
+          type: integer
+          minimum: 1
+        Title:
+          type: string
+          minLength: 1
+          description: Уже после trim, непустой.
+        Description:
+          type: string
+          description: Может быть пустой строкой.
+        CreatedAt:
+          $ref: "#/components/schemas/Timestamp"
+        State:
+          $ref: "#/components/schemas/State"
+        CurrentStateAt:
+          $ref: "#/components/schemas/Timestamp"
+    TaskCreate:
+      type: object
+      additionalProperties: false
+      required: [Title]
+      properties:
+        Title:
+          type: string
+          minLength: 1
+          description: |
+            Обязателен. Сервер обрезает пробелы по краям и затем отвергает
+            пустую строку с 400 invalid_title.
+        Description:
+          type: string
+          description: |
+            Необязателен. Если поля нет, сохраняется пустая строка.
+            Пробелы по краям обрезаются. null недопустим.
+    TaskUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: |
+        Хотя бы одно из полей. Непереданное поле не меняется.
+        Неизвестные поля и пустой объект — 400.
+      properties:
+        Title:
+          type: string
+          minLength: 1
+          description: Если передан, после trim должен быть непустым.
+        Description:
+          type: string
+          description: Если передан, заменяет описание, в том числе на пустую строку.
+    Timestamp:
+      type: string
+      format: date-time
+      description: |
+        ISO-8601 UTC с суффиксом Z и миллисекундами: YYYY-MM-DDThh:mm:ss.sssZ.
+        Старые записи без доли секунды по-прежнему читаются.
+      examples: ["2026-11-09T16:48:00.000Z"]
+    Metrics:
+      type: object
+      additionalProperties: false
+      required: [CycleTime, LeadTime, Throughput]
+      properties:
+        CycleTime:
+          type: number
+          minimum: 0
+          description: Среднее число секунд InProgress → Done, иначе 0.
+        LeadTime:
+          type: number
+          minimum: 0
+          description: Среднее число секунд от создания до Done, иначе 0.
+        Throughput:
+          type: integer
+          minimum: 0
+          description: Число переходов в Done за последние 7 суток.
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum: [not_found, invalid_transition, invalid_title, invalid_state, invalid_task_id, invalid_query, invalid_body, invalid_input, storage_error]
+        message:
+          type: string
+          minLength: 1
+          description: Человекочитаемая деталь. Код error при этом не меняется.
+  responses:
+    NotFound:
+      description: Задача не найдена или уже удалена
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: not_found
+            message: Задача не найдена
+    InvalidTransition:
+      description: Переход состояния недопустим
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: invalid_transition
+            message: Недопустимый переход состояния
+    ValidationError:
+      description: Некорректное тело, путь или query (HTTP 400, код invalid_*)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            emptyTitle:
+              value:
+                error: invalid_title
+                message: Title обязателен
+            badState:
+              value:
+                error: invalid_state
+                message: Недопустимое значение state
+    StorageError:
+      description: Хранилище не прочитано, не записано или lock не получен
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: storage_error
+            message: Ошибка хранилища

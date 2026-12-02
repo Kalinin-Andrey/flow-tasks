@@ -1,0 +1,60 @@
+diff --git a/tests/test_domain.py b/tests/test_domain.py
+--- a/tests/test_domain.py
++++ b/tests/test_domain.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import inspect
++import time
+ from dataclasses import dataclass, field
+ from typing import get_type_hints
+ 
+@@ -438,3 +439,48 @@
+     svc = TaskService(repo, clock=lambda: FIXED_NOW)
+     svc.create_task("T")
+     assert repo.update_calls == 1
++
++
++def test_metrics_smoke_pins_values_and_times_compute_metrics() -> None:
++    """Фиксирует CycleTime, LeadTime и Throughput и печатает время расчёта.
++
++    Один и тот же прогон до и после оптимизации domain.metrics.
++    Время: pytest -s tests/test_domain.py::test_metrics_smoke_pins_values_and_times_compute_metrics
++    """
++    task_count = 8000
++    repeats = 5
++    created_at = "2026-11-11T10:00:00Z"
++    started_at = "2026-11-11T11:00:00Z"
++    done_at = "2026-11-11T13:00:00Z"
++    events: list[Event] = []
++    for task_id in range(1, task_count + 1):
++        events.append(
++            Event(TaskID=task_id, StateFrom=STATE_NONE, StateTo=STATE_BACKLOG, T=created_at)
++        )
++        events.append(
++            Event(
++                TaskID=task_id,
++                StateFrom=STATE_BACKLOG,
++                StateTo=STATE_IN_PROGRESS,
++                T=started_at,
++            )
++        )
++        events.append(
++            Event(
++                TaskID=task_id,
++                StateFrom=STATE_IN_PROGRESS,
++                StateTo=STATE_DONE,
++                T=done_at,
++            )
++        )
++    compute_metrics(events, FIXED_NOW)
++    started = time.perf_counter()
++    measured = Metrics(CycleTime=0.0, LeadTime=0.0, Throughput=0)
++    for _ in range(repeats):
++        measured = compute_metrics(events, FIXED_NOW)
++    elapsed = time.perf_counter() - started
++    assert measured == Metrics(CycleTime=7200.0, LeadTime=10800.0, Throughput=task_count)
++    print(
++        f"smoke compute_metrics: tasks={task_count} events={len(events)} "
++        f"repeats={repeats} elapsed_s={elapsed:.6f}"
++    )

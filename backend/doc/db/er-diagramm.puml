@@ -1,0 +1,63 @@
+@startuml
+hide circle
+skinparam linetype ortho
+
+entity "state" as state {
+  * id : smallint <<PK>>
+  --
+  * name : text <<UK>>
+}
+
+entity "task" as task {
+  * id : bigint <<PK>>
+  --
+  * title : text
+  * description : text
+  * created_at : timestamptz
+  * state : smallint <<FK>>
+  * current_state_at : timestamptz
+}
+
+entity "event" as event {
+  * id : bigint <<PK>>
+  --
+  * task_id : bigint
+  * state_from : smallint
+  * state_to : smallint
+  * t : timestamptz
+}
+
+entity "tag" as tag {
+  * id : bigint <<PK>>
+  --
+  * name : text <<UK>>
+}
+
+entity "task_tag" as task_tag {
+  * task_id : bigint <<PK>> <<FK>>
+  * tag_id : bigint <<PK>> <<FK>>
+}
+
+state ||--o{ task
+task ||--o{ task_tag
+tag ||--o{ task_tag
+task ||--o{ event
+
+note right of task_tag
+  Пара (task_id, tag_id) уникальна.
+  У задачи сколько угодно тегов:
+  ноль, один или больше.
+end note
+
+note bottom of event
+  task_id без внешнего ключа:
+  событие остаётся после удаления задачи.
+  state_from и state_to допускают 0.
+  0 не входит в state.
+end note
+
+note bottom of task
+  id выдаётся с 1 и не переиспользуется.
+  Удалённая задача в этой таблице не хранится.
+end note
+@enduml

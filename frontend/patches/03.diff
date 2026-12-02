@@ -1,0 +1,1360 @@
+diff --git a/docker-compose.local.yml b/docker-compose.local.yml
+--- a/docker-compose.local.yml
++++ b/docker-compose.local.yml
+@@ -38,6 +38,10 @@
+     build:
+       context: ./frontend
+       dockerfile: Dockerfile
++      args:
++        VITE_AUTH_LOGIN: ${VITE_AUTH_LOGIN:-flow}
++        VITE_AUTH_PASSWORD: ${VITE_AUTH_PASSWORD:-tasks}
++        VITE_API_BASE_URL: ""
+     ports:
+       - "8000:80"
+     depends_on:
+diff --git a/frontend/package.json b/frontend/package.json
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -10,8 +10,10 @@
+     "preview": "vite preview"
+   },
+   "dependencies": {
++    "@tanstack/react-query": "^5.108.4",
+     "react": "^19.3.1",
+-    "react-dom": "^19.3.1"
++    "react-dom": "^19.3.1",
++    "react-router": "^8.5.3"
+   },
+   "devDependencies": {
+     "@types/node": "^24.19.2",
+diff --git a/frontend/package-lock.json b/frontend/package-lock.json
+--- a/frontend/package-lock.json
++++ b/frontend/package-lock.json
+@@ -8,8 +8,10 @@
+       "name": "flowtasks",
+       "version": "0.1.0",
+       "dependencies": {
++        "@tanstack/react-query": "^5.108.4",
+         "react": "^19.3.1",
+-        "react-dom": "^19.3.1"
++        "react-dom": "^19.3.1",
++        "react-router": "^8.5.3"
+       },
+       "devDependencies": {
+         "@types/node": "^24.19.2",
+@@ -434,6 +436,12 @@
+         "node": "^20.19.0 || >=22.12.0"
+       }
+     },
++    "node_modules/@remix-run/route-pattern": {
++      "version": "0.22.1",
++      "resolved": "https://registry.npmjs.org/@remix-run/route-pattern/-/route-pattern-0.22.1.tgz",
++      "integrity": "sha512-czdGJWh09Lapvcqt7Vb09KlrU2PhRJ8xQaI+AItTuD9aDJ5MAgxnS38lnys6Ll+6RJEqPiaUqTwIQhVLwFvv+w==",
++      "license": "MIT"
++    },
+     "node_modules/@rolldown/binding-android-arm-eabi": {
+       "version": "1.2.19",
+       "resolved": "https://registry.npmjs.org/@rolldown/binding-android-arm-eabi/-/binding-android-arm-eabi-1.2.19.tgz",
+@@ -733,6 +741,38 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/@tanstack/query-core": {
++      "version": "5.108.4",
++      "resolved": "https://registry.npmjs.org/@tanstack/query-core/-/query-core-5.108.4.tgz",
++      "integrity": "sha512-2Ks5dlLWz4eXJrthOyG0qW3SLt3xx0RrQmAmN0rnmogiaaOYuWiAe6HAm9KE2b2v8nig+vraNz8fsfZ6fF6zFg==",
++      "license": "MIT",
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/tannerlinsley"
++      }
++    },
++    "node_modules/@tanstack/react-query": {
++      "version": "5.108.4",
++      "resolved": "https://registry.npmjs.org/@tanstack/react-query/-/react-query-5.108.4.tgz",
++      "integrity": "sha512-GlTa94kfEKTVsbzXe58rFA3GZ0ZE7N1aFtbZAfOS3XxMv8YNn4C+8rsz40LorHLazdm5PsqCroWaYAR+ZkMXMQ==",
++      "license": "MIT",
++      "dependencies": {
++        "@tanstack/query-core": "5.108.4"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/tannerlinsley"
++      },
++      "peerDependencies": {
++        "@types/react": "^18 || ^19",
++        "react": "^18 || ^19"
++      },
++      "peerDependenciesMeta": {
++        "@types/react": {
++          "optional": true
++        }
++      }
++    },
+     "node_modules/@tybys/wasm-util": {
+       "version": "0.10.5",
+       "resolved": "https://registry.npmjs.org/@tybys/wasm-util/-/wasm-util-0.10.5.tgz",
+@@ -758,7 +798,7 @@
+       "version": "19.3.0",
+       "resolved": "https://registry.npmjs.org/@types/react/-/react-19.3.0.tgz",
+       "integrity": "sha512-N0rFCuH9YoxG9/m61l9MfpJKfmLOVU0em7ipIz6TRgSSkvReLB9vL85GB+yr8Bs5leqpvg96JSwF4ZS1s4viQg==",
+-      "dev": true,
++      "devOptional": true,
+       "license": "MIT",
+       "dependencies": {
+         "csstype": "^3.2.2"
+@@ -768,7 +808,7 @@
+       "version": "19.3.0",
+       "resolved": "https://registry.npmjs.org/@types/react-dom/-/react-dom-19.3.0.tgz",
+       "integrity": "sha512-ZI7bU42mZXXKHn/qNLEw2IrbiINU7X5+vfgdixBHkCNpYWXjKgfQ/P+uyGb5CjOLB9UcnTeg3rylQtV2hym44Q==",
+-      "dev": true,
++      "devOptional": true,
+       "license": "MIT",
+       "peerDependencies": {
+         "@types/react": "^19.3.0"
+@@ -1144,11 +1184,17 @@
+         }
+       }
+     },
++    "node_modules/cookie-es": {
++      "version": "3.1.1",
++      "resolved": "https://registry.npmjs.org/cookie-es/-/cookie-es-3.1.1.tgz",
++      "integrity": "sha512-UaXxwISYJPTr9hwQxMFYZ7kNhSXboMXP+Z3TRX6f1/NyaGPfuNUZOWP1pUEb75B2HjfklIYLVRfWiFZJyC6Npg==",
++      "license": "MIT"
++    },
+     "node_modules/csstype": {
+       "version": "3.2.4",
+       "resolved": "https://registry.npmjs.org/csstype/-/csstype-3.2.4.tgz",
+       "integrity": "sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==",
+-      "dev": true,
++      "devOptional": true,
+       "license": "MIT"
+     },
+     "node_modules/detect-libc": {
+@@ -1603,6 +1649,36 @@
+       },
+       "peerDependencies": {
+         "react": "^19.3.1"
++      }
++    },
++    "node_modules/react-router": {
++      "version": "8.5.3",
++      "resolved": "https://registry.npmjs.org/react-router/-/react-router-8.5.3.tgz",
++      "integrity": "sha512-oPYDMFH4CFeJ8n2dKvKHPAByYQhEikuvUf6OruNMuxgrq2hvZn7jz0cO/IdFW//EH1a/Vcwi84v405B2Q/gxTw==",
++      "license": "MIT",
++      "dependencies": {
++        "@remix-run/route-pattern": "^0.22.1",
++        "cookie-es": "^3.1.1"
++      },
++      "engines": {
++        "node": ">=22.22.0"
++      },
++      "peerDependencies": {
++        "@types/react": ">=19.2.0",
++        "@types/react-dom": ">=19.2.0",
++        "react": ">=19.2.7",
++        "react-dom": ">=19.2.7"
++      },
++      "peerDependenciesMeta": {
++        "@types/react": {
++          "optional": true
++        },
++        "@types/react-dom": {
++          "optional": true
++        },
++        "react-dom": {
++          "optional": true
++        }
+       }
+     },
+     "node_modules/rolldown": {
+diff --git a/frontend/Dockerfile b/frontend/Dockerfile
+--- a/frontend/Dockerfile
++++ b/frontend/Dockerfile
+@@ -8,6 +8,12 @@
+ RUN npm ci
+ 
+ COPY . .
++ARG VITE_AUTH_LOGIN
++ARG VITE_AUTH_PASSWORD
++ARG VITE_API_BASE_URL=
++ENV VITE_AUTH_LOGIN=$VITE_AUTH_LOGIN
++ENV VITE_AUTH_PASSWORD=$VITE_AUTH_PASSWORD
++ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
+ RUN npm run build
+ 
+ FROM nginx:1.28-alpine
+diff --git a/frontend/nginx.conf b/frontend/nginx.conf
+--- a/frontend/nginx.conf
++++ b/frontend/nginx.conf
+@@ -3,6 +3,18 @@
+     server_name localhost;
+     root /usr/share/nginx/html;
+ 
++    location /tasks {
++        proxy_pass http://backend:8000;
++    }
++
++    location /metrics {
++        proxy_pass http://backend:8000;
++    }
++
++    location /stats {
++        proxy_pass http://backend:8000;
++    }
++
+     location / {
+         try_files $uri $uri/ /index.html;
+     }
+diff --git a/frontend/vite.config.ts b/frontend/vite.config.ts
+--- a/frontend/vite.config.ts
++++ b/frontend/vite.config.ts
+@@ -4,4 +4,11 @@
+ // https://vite.dev/config/
+ export default defineConfig({
+   plugins: [react()],
++  server: {
++    proxy: {
++      '/tasks': 'http://127.0.0.1:8001',
++      '/metrics': 'http://127.0.0.1:8001',
++      '/stats': 'http://127.0.0.1:8001',
++    },
++  },
+ })
+diff --git a/frontend/src/api/http.ts b/frontend/src/api/http.ts
+--- a/frontend/src/api/http.ts
++++ b/frontend/src/api/http.ts
+@@ -1,4 +1,5 @@
+ import type { ApiErrorBody, ApiErrorCode } from '../types/error.ts'
++import { clearToken, readToken } from '../auth/token.ts'
+ 
+ const errorCodes = new Set<ApiErrorCode>([
+   'not_found',
+@@ -26,7 +27,7 @@
+ 
+ function apiBase(): string {
+   const configured = import.meta.env.VITE_API_BASE_URL?.trim()
+-  if (!configured) return 'http://127.0.0.1:8001'
++  if (!configured) return ''
+   return configured.replace(/\/$/, '')
+ }
+ 
+@@ -41,14 +42,26 @@
+   )
+ }
+ 
++function redirectToLogin(): void {
++  if (window.location.pathname.startsWith('/login')) return
++  window.location.assign('/login')
++}
++
+ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+   const headers = new Headers(init?.headers)
+   if (!headers.has('Accept')) headers.set('Accept', 'application/json')
+   if (init?.body !== undefined && !headers.has('Content-Type')) {
+     headers.set('Content-Type', 'application/json')
+   }
++  const token = readToken()
++  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`)
+ 
+   const response = await fetch(`${apiBase()}${path}`, { ...init, headers })
++  if (response.status === 401) {
++    clearToken()
++    redirectToLogin()
++    throw new ApiError(401, 'invalid_body', 'Нужна авторизация')
++  }
+   if (response.status === 204) return undefined as T
+ 
+   const text = await response.text()
+diff --git a/frontend/src/app/App.tsx b/frontend/src/app/App.tsx
+--- a/frontend/src/app/App.tsx
++++ b/frontend/src/app/App.tsx
+@@ -1,50 +1,53 @@
+-import { Badge } from '../components/ui/Badge.tsx'
+-import { Button } from '../components/ui/Button.tsx'
+-import { Card } from '../components/ui/Card.tsx'
+-import { Stack } from '../components/ui/Stack.tsx'
+-import { TextArea } from '../components/ui/TextArea.tsx'
+-import { TextField } from '../components/ui/TextField.tsx'
+-import { ThemeToggle } from '../components/ui/ThemeToggle.tsx'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { BrowserRouter, Navigate, Route, Routes } from 'react-router'
++import { ApiError } from '../api/http.ts'
++import { AuthProvider } from '../auth/AuthProvider.tsx'
++import { RequireAuth } from '../auth/RequireAuth.tsx'
++import { DashboardPage } from '../pages/DashboardPage.tsx'
++import { LoginPage } from '../pages/LoginPage.tsx'
++import { TasksPage } from '../pages/TasksPage.tsx'
+ import { ThemeProvider } from '../theme/ThemeProvider.tsx'
+-import { TaskState } from '../types/task.ts'
++
++const queryClient = new QueryClient({
++  defaultOptions: {
++    queries: {
++      retry: (failureCount, error) => {
++        if (error instanceof ApiError && (error.status === 401 || error.status === 404)) return false
++        return failureCount < 1
++      },
++    },
++  },
++})
+ 
+ export function App() {
+   return (
+     <ThemeProvider>
+-      <div className="shell">
+-        <header className="topbar">
+-          <span className="brand">FlowTasks</span>
+-          <ThemeToggle />
+-        </header>
+-        <main>
+-          <h1>Доска</h1>
+-          <p className="lede">Минимальный каркас: светлая и тёмная темы, общие поля и действия.</p>
+-          <Stack>
+-            <div className="row">
+-              <Badge state={TaskState.Backlog} />
+-              <Badge state={TaskState.InProgress} />
+-              <Badge state={TaskState.Done} />
+-            </div>
+-            <Card title="Задача">
+-              <form
+-                onSubmit={(event) => {
+-                  event.preventDefault()
+-                }}
+-              >
+-                <Stack>
+-                  <TextField label="Название" name="title" placeholder="Короткий заголовок" />
+-                  <TextArea label="Описание" name="description" placeholder="Необязательно" />
+-                  <div className="row">
+-                    <Button type="submit">Сохранить</Button>
+-                    <Button variant="secondary">Отмена</Button>
+-                    <Button variant="ghost">Удалить</Button>
+-                  </div>
+-                </Stack>
+-              </form>
+-            </Card>
+-          </Stack>
+-        </main>
+-      </div>
++      <QueryClientProvider client={queryClient}>
++        <BrowserRouter>
++          <AuthProvider>
++            <Routes>
++              <Route path="/login" element={<LoginPage />} />
++              <Route
++                path="/"
++                element={
++                  <RequireAuth>
++                    <DashboardPage />
++                  </RequireAuth>
++                }
++              />
++              <Route
++                path="/list"
++                element={
++                  <RequireAuth>
++                    <TasksPage />
++                  </RequireAuth>
++                }
++              />
++              <Route path="*" element={<Navigate to="/" replace />} />
++            </Routes>
++          </AuthProvider>
++        </BrowserRouter>
++      </QueryClientProvider>
+     </ThemeProvider>
+   )
+ }
+diff --git a/frontend/src/styles/global.css b/frontend/src/styles/global.css
+--- a/frontend/src/styles/global.css
++++ b/frontend/src/styles/global.css
+@@ -204,3 +204,127 @@
+   color: var(--text);
+   border: 1px solid var(--border);
+ }
++
++.badge--priority {
++  background: transparent;
++  color: var(--text);
++  border: 1px solid var(--border);
++}
++
++.button:disabled {
++  opacity: 0.6;
++  cursor: default;
++}
++
++.shell--wide {
++  width: min(1120px, calc(100% - 32px));
++}
++
++.nav {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 12px;
++}
++
++.nav__link,
++.brand {
++  color: inherit;
++  text-decoration: none;
++}
++
++.nav__link:hover {
++  text-decoration: underline;
++}
++
++.muted,
++.empty {
++  color: var(--muted);
++}
++
++.error {
++  color: #9b2c2c;
++}
++
++:root[data-theme='dark'] .error {
++  color: #ffb4a8;
++}
++
++.filters {
++  display: grid;
++  grid-template-columns: repeat(2, minmax(0, 1fr));
++  gap: 12px;
++}
++
++.stats {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 12px;
++  margin-bottom: 20px;
++}
++
++.stat {
++  padding: 14px 16px;
++  border: 1px solid var(--border);
++  border-radius: var(--radius);
++  background: var(--secondary);
++  color: #002f55;
++  box-shadow: var(--shadow);
++}
++
++.stat strong {
++  display: block;
++  margin-top: 4px;
++  font-size: 28px;
++}
++
++.board {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 12px;
++  align-items: start;
++}
++
++.column {
++  min-height: 220px;
++  padding: 12px;
++  border: 1px dashed var(--border);
++  border-radius: var(--radius);
++  background: color-mix(in srgb, var(--secondary) 28%, var(--bg));
++}
++
++.column h2 {
++  margin-bottom: 12px;
++  font-size: 18px;
++}
++
++.column--active {
++  border-style: solid;
++  border-color: var(--accent);
++  box-shadow: var(--shadow);
++}
++
++.task-card {
++  padding: 14px;
++  border: 1px solid var(--border);
++  border-radius: var(--radius);
++  background: var(--surface);
++  box-shadow: var(--shadow);
++}
++
++.task-card h3 {
++  margin: 10px 0 6px;
++  font-size: 18px;
++}
++
++.task-card[draggable='true'] {
++  cursor: grab;
++}
++
++@media (max-width: 800px) {
++  .board,
++  .stats,
++  .filters {
++    grid-template-columns: 1fr;
++  }
++}
+diff --git a/frontend/src/vite-env.d.ts b/frontend/src/vite-env.d.ts
+--- a/frontend/src/vite-env.d.ts
++++ b/frontend/src/vite-env.d.ts
+@@ -2,6 +2,8 @@
+ 
+ interface ImportMetaEnv {
+   readonly VITE_API_BASE_URL?: string
++  readonly VITE_AUTH_LOGIN?: string
++  readonly VITE_AUTH_PASSWORD?: string
+ }
+ 
+ interface ImportMeta {
+diff --git a/frontend/src/api/queries.ts b/frontend/src/api/queries.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/api/queries.ts
+@@ -0,0 +1,84 @@
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
++import { clearPriority, writePriority } from '../priority/storage.ts'
++import type { Priority } from '../types/priority.ts'
++import type { TaskState } from '../types/task.ts'
++import { getMetrics } from './metrics.ts'
++import { createTask, deleteTask, listTasks, transitionTask, updateTask } from './tasks.ts'
++
++export type StatusFilter = TaskState | 'all'
++
++export const metricsKey = ['metrics'] as const
++
++export function tasksKey(status: StatusFilter) {
++  return ['tasks', status] as const
++}
++
++export function useTasks(status: StatusFilter) {
++  return useQuery({
++    queryKey: tasksKey(status),
++    queryFn: () => listTasks(status === 'all' ? undefined : { state: status }),
++  })
++}
++
++export function useMetrics() {
++  return useQuery({
++    queryKey: metricsKey,
++    queryFn: getMetrics,
++  })
++}
++
++function useRefreshTasks() {
++  const queryClient = useQueryClient()
++  return () => {
++    void queryClient.invalidateQueries({ queryKey: ['tasks'] })
++    void queryClient.invalidateQueries({ queryKey: metricsKey })
++  }
++}
++
++export function useCreateTask() {
++  const refresh = useRefreshTasks()
++  return useMutation({
++    mutationFn: async (input: { title: string; description: string; priority: Priority }) => {
++      const task = await createTask({ Title: input.title, Description: input.description })
++      writePriority(task.ID, input.priority)
++      return task
++    },
++    onSuccess: refresh,
++  })
++}
++
++export function useUpdateTask() {
++  const refresh = useRefreshTasks()
++  return useMutation({
++    mutationFn: async (input: {
++      id: number
++      title: string
++      description: string
++      priority: Priority
++    }) => {
++      const task = await updateTask(input.id, { Title: input.title, Description: input.description })
++      writePriority(input.id, input.priority)
++      return task
++    },
++    onSuccess: refresh,
++  })
++}
++
++export function useDeleteTask() {
++  const refresh = useRefreshTasks()
++  return useMutation({
++    mutationFn: async (taskId: number) => {
++      await deleteTask(taskId)
++      clearPriority(taskId)
++    },
++    onSuccess: refresh,
++  })
++}
++
++export function useTransitionTask() {
++  const refresh = useRefreshTasks()
++  return useMutation({
++    mutationFn: (taskId: number) => transitionTask(taskId),
++    onSuccess: refresh,
++  })
++}
+diff --git a/frontend/src/auth/AuthProvider.tsx b/frontend/src/auth/AuthProvider.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/auth/AuthProvider.tsx
+@@ -0,0 +1,26 @@
++import { useState, type ReactNode } from 'react'
++import { useNavigate } from 'react-router'
++import { authenticate } from './credentials.ts'
++import { AuthContext } from './context.ts'
++import { clearToken, readToken } from './token.ts'
++
++export function AuthProvider({ children }: { children: ReactNode }) {
++  const navigate = useNavigate()
++  const [token, setToken] = useState<string | null>(readToken)
++
++  const login = (loginName: string, password: string) => {
++    const ok = authenticate(loginName, password)
++    if (!ok) return false
++    setToken(readToken())
++    navigate('/', { replace: true })
++    return true
++  }
++
++  const logout = () => {
++    clearToken()
++    setToken(null)
++    navigate('/login', { replace: true })
++  }
++
++  return <AuthContext.Provider value={{ token, login, logout }}>{children}</AuthContext.Provider>
++}
+diff --git a/frontend/src/auth/RequireAuth.tsx b/frontend/src/auth/RequireAuth.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/auth/RequireAuth.tsx
+@@ -0,0 +1,9 @@
++import type { ReactNode } from 'react'
++import { Navigate } from 'react-router'
++import { useAuth } from './useAuth.ts'
++
++export function RequireAuth({ children }: { children: ReactNode }) {
++  const { token } = useAuth()
++  if (!token) return <Navigate to="/login" replace />
++  return children
++}
+diff --git a/frontend/src/auth/context.ts b/frontend/src/auth/context.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/auth/context.ts
+@@ -0,0 +1,9 @@
++import { createContext } from 'react'
++
++export type AuthContextValue = {
++  token: string | null
++  login: (login: string, password: string) => boolean
++  logout: () => void
++}
++
++export const AuthContext = createContext<AuthContextValue | null>(null)
+diff --git a/frontend/src/auth/credentials.ts b/frontend/src/auth/credentials.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/auth/credentials.ts
+@@ -0,0 +1,14 @@
++import { writeToken } from './token.ts'
++
++export function authConfigured(): boolean {
++  return Boolean(import.meta.env.VITE_AUTH_LOGIN && import.meta.env.VITE_AUTH_PASSWORD)
++}
++
++export function authenticate(login: string, password: string): boolean {
++  const expectedLogin = import.meta.env.VITE_AUTH_LOGIN ?? ''
++  const expectedPassword = import.meta.env.VITE_AUTH_PASSWORD ?? ''
++  if (!expectedLogin || !expectedPassword) return false
++  if (login !== expectedLogin || password !== expectedPassword) return false
++  writeToken(crypto.randomUUID())
++  return true
++}
+diff --git a/frontend/src/auth/token.ts b/frontend/src/auth/token.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/auth/token.ts
+@@ -0,0 +1,13 @@
++const tokenKey = 'flowtasks-token'
++
++export function readToken(): string | null {
++  return localStorage.getItem(tokenKey)
++}
++
++export function writeToken(token: string): void {
++  localStorage.setItem(tokenKey, token)
++}
++
++export function clearToken(): void {
++  localStorage.removeItem(tokenKey)
++}
+diff --git a/frontend/src/auth/useAuth.ts b/frontend/src/auth/useAuth.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/auth/useAuth.ts
+@@ -0,0 +1,8 @@
++import { useContext } from 'react'
++import { AuthContext, type AuthContextValue } from './context.ts'
++
++export function useAuth(): AuthContextValue {
++  const value = useContext(AuthContext)
++  if (!value) throw new Error('useAuth используется внутри AuthProvider')
++  return value
++}
+diff --git a/frontend/src/components/layout/AppShell.tsx b/frontend/src/components/layout/AppShell.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/layout/AppShell.tsx
+@@ -0,0 +1,37 @@
++import type { ReactNode } from 'react'
++import { Link } from 'react-router'
++import { useAuth } from '../../auth/useAuth.ts'
++import { cx } from '../ui/cx.ts'
++import { Button } from '../ui/Button.tsx'
++import { ThemeToggle } from '../ui/ThemeToggle.tsx'
++
++type AppShellProps = {
++  children: ReactNode
++  wide?: boolean
++}
++
++export function AppShell({ children, wide = false }: AppShellProps) {
++  const { logout } = useAuth()
++  return (
++    <div className={cx('shell', wide && 'shell--wide')}>
++      <header className="topbar">
++        <Link className="brand" to="/">
++          FlowTasks
++        </Link>
++        <nav className="nav">
++          <Link className="nav__link" to="/">
++            Доска
++          </Link>
++          <Link className="nav__link" to="/list">
++            Список
++          </Link>
++          <ThemeToggle />
++          <Button variant="ghost" onClick={logout}>
++            Выйти
++          </Button>
++        </nav>
++      </header>
++      {children}
++    </div>
++  )
++}
+diff --git a/frontend/src/components/tasks/TaskCard.tsx b/frontend/src/components/tasks/TaskCard.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/tasks/TaskCard.tsx
+@@ -0,0 +1,53 @@
++import type { Priority } from '../../types/priority.ts'
++import { priorityLabels } from '../../types/priority.ts'
++import type { Task } from '../../types/task.ts'
++import { Badge } from '../ui/Badge.tsx'
++import { Button } from '../ui/Button.tsx'
++
++type TaskCardProps = {
++  task: Task
++  priority: Priority
++  draggable?: boolean
++  onEdit: () => void
++  onDelete: () => void
++  onDragStart?: () => void
++  onDragEnd?: () => void
++}
++
++export function TaskCard({
++  task,
++  priority,
++  draggable = false,
++  onEdit,
++  onDelete,
++  onDragStart,
++  onDragEnd,
++}: TaskCardProps) {
++  return (
++    <article
++      className="task-card"
++      draggable={draggable}
++      onDragStart={(event) => {
++        event.dataTransfer.setData('text/plain', String(task.ID))
++        event.dataTransfer.effectAllowed = 'move'
++        onDragStart?.()
++      }}
++      onDragEnd={() => onDragEnd?.()}
++    >
++      <div className="row">
++        <Badge state={task.State} />
++        <span className="badge badge--priority">{priorityLabels[priority]}</span>
++      </div>
++      <h3>{task.Title}</h3>
++      {task.Description ? <p className="muted">{task.Description}</p> : null}
++      <div className="row">
++        <Button variant="secondary" onClick={onEdit}>
++          Изменить
++        </Button>
++        <Button variant="ghost" onClick={onDelete}>
++          Удалить
++        </Button>
++      </div>
++    </article>
++  )
++}
+diff --git a/frontend/src/components/tasks/TaskFilters.tsx b/frontend/src/components/tasks/TaskFilters.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/tasks/TaskFilters.tsx
+@@ -0,0 +1,70 @@
++import type { StatusFilter } from '../../api/queries.ts'
++import { Priority, priorityLabels, type Priority as PriorityValue } from '../../types/priority.ts'
++import { TaskState } from '../../types/task.ts'
++
++export type PriorityFilter = PriorityValue | 'all'
++
++type TaskFiltersProps = {
++  status: StatusFilter
++  priority: PriorityFilter
++  onStatus: (status: StatusFilter) => void
++  onPriority: (priority: PriorityFilter) => void
++}
++
++const statuses: Array<{ value: StatusFilter; label: string }> = [
++  { value: 'all', label: 'Все' },
++  { value: TaskState.Backlog, label: 'Backlog' },
++  { value: TaskState.InProgress, label: 'InProgress' },
++  { value: TaskState.Done, label: 'Done' },
++]
++
++function readStatus(value: string): StatusFilter {
++  if (value === 'all') return 'all'
++  const state = Number(value)
++  if (state === TaskState.Backlog || state === TaskState.InProgress || state === TaskState.Done) {
++    return state
++  }
++  return 'all'
++}
++
++function readPriority(value: string): PriorityFilter {
++  if (value === 'all') return 'all'
++  if (value === Priority.Low || value === Priority.Normal || value === Priority.High) return value
++  return 'all'
++}
++
++export function TaskFilters({ status, priority, onStatus, onPriority }: TaskFiltersProps) {
++  return (
++    <div className="filters">
++      <label className="field">
++        <span className="field__label">Статус</span>
++        <select
++          className="field__control"
++          value={String(status)}
++          onChange={(event) => onStatus(readStatus(event.target.value))}
++        >
++          {statuses.map((item) => (
++            <option key={String(item.value)} value={String(item.value)}>
++              {item.label}
++            </option>
++          ))}
++        </select>
++      </label>
++      <label className="field">
++        <span className="field__label">Приоритет</span>
++        <select
++          className="field__control"
++          value={priority}
++          onChange={(event) => onPriority(readPriority(event.target.value))}
++        >
++          <option value="all">Все</option>
++          {Object.values(Priority).map((value) => (
++            <option key={value} value={value}>
++              {priorityLabels[value]}
++            </option>
++          ))}
++        </select>
++      </label>
++    </div>
++  )
++}
+diff --git a/frontend/src/components/tasks/TaskForm.tsx b/frontend/src/components/tasks/TaskForm.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/tasks/TaskForm.tsx
+@@ -0,0 +1,76 @@
++import { useState, type FormEvent } from 'react'
++import { Priority, priorityLabels, type Priority as PriorityValue } from '../../types/priority.ts'
++import { Button } from '../ui/Button.tsx'
++import { Stack } from '../ui/Stack.tsx'
++import { TextArea } from '../ui/TextArea.tsx'
++import { TextField } from '../ui/TextField.tsx'
++
++export type TaskDraft = {
++  title: string
++  description: string
++  priority: PriorityValue
++}
++
++type TaskFormProps = {
++  initial?: TaskDraft
++  pending?: boolean
++  submitLabel: string
++  onSubmit: (draft: TaskDraft) => void
++  onCancel?: () => void
++}
++
++export function TaskForm({ initial, pending = false, submitLabel, onSubmit, onCancel }: TaskFormProps) {
++  const [title, setTitle] = useState(initial?.title ?? '')
++  const [description, setDescription] = useState(initial?.description ?? '')
++  const [priority, setPriority] = useState<PriorityValue>(initial?.priority ?? Priority.Normal)
++  const [error, setError] = useState('')
++
++  const submit = (event: FormEvent) => {
++    event.preventDefault()
++    const nextTitle = title.trim()
++    if (!nextTitle) {
++      setError('Название обязательно')
++      return
++    }
++    setError('')
++    onSubmit({ title: nextTitle, description: description.trim(), priority })
++  }
++
++  return (
++    <form onSubmit={submit}>
++      <Stack>
++        <TextField label="Название" value={title} onChange={(event) => setTitle(event.target.value)} />
++        <TextArea
++          label="Описание"
++          value={description}
++          onChange={(event) => setDescription(event.target.value)}
++        />
++        <label className="field">
++          <span className="field__label">Приоритет</span>
++          <select
++            className="field__control"
++            value={priority}
++            onChange={(event) => setPriority(event.target.value as PriorityValue)}
++          >
++            {Object.values(Priority).map((value) => (
++              <option key={value} value={value}>
++                {priorityLabels[value]}
++              </option>
++            ))}
++          </select>
++        </label>
++        {error ? <p className="error">{error}</p> : null}
++        <div className="row">
++          <Button type="submit" disabled={pending}>
++            {submitLabel}
++          </Button>
++          {onCancel ? (
++            <Button variant="ghost" onClick={onCancel} disabled={pending}>
++              Отмена
++            </Button>
++          ) : null}
++        </div>
++      </Stack>
++    </form>
++  )
++}
+diff --git a/frontend/src/components/tasks/TaskList.tsx b/frontend/src/components/tasks/TaskList.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/tasks/TaskList.tsx
+@@ -0,0 +1,27 @@
++import type { Priority } from '../../types/priority.ts'
++import type { Task } from '../../types/task.ts'
++import { TaskCard } from './TaskCard.tsx'
++
++type TaskListProps = {
++  tasks: Task[]
++  priorityOf: (taskId: number) => Priority
++  onEdit: (task: Task) => void
++  onDelete: (task: Task) => void
++}
++
++export function TaskList({ tasks, priorityOf, onEdit, onDelete }: TaskListProps) {
++  if (tasks.length === 0) return <p className="empty">Задач нет</p>
++  return (
++    <div className="stack stack--sm">
++      {tasks.map((task) => (
++        <TaskCard
++          key={task.ID}
++          task={task}
++          priority={priorityOf(task.ID)}
++          onEdit={() => onEdit(task)}
++          onDelete={() => onDelete(task)}
++        />
++      ))}
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/DashboardPage.tsx b/frontend/src/pages/DashboardPage.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/pages/DashboardPage.tsx
+@@ -0,0 +1,103 @@
++import { useState } from 'react'
++import { useNavigate } from 'react-router'
++import { ApiError } from '../api/http.ts'
++import { useDeleteTask, useMetrics, useTasks, useTransitionTask } from '../api/queries.ts'
++import { AppShell } from '../components/layout/AppShell.tsx'
++import { TaskCard } from '../components/tasks/TaskCard.tsx'
++import { readPriority } from '../priority/storage.ts'
++import { canMove, formatDuration } from '../tasks/flow.ts'
++import { TaskState, type TaskState as TaskStateValue, type Task } from '../types/task.ts'
++
++const columns: Array<{ state: TaskStateValue; title: string }> = [
++  { state: TaskState.Backlog, title: 'Backlog' },
++  { state: TaskState.InProgress, title: 'InProgress' },
++  { state: TaskState.Done, title: 'Done' },
++]
++
++function errorText(error: unknown): string {
++  if (error instanceof ApiError) return error.message
++  return 'Не удалось выполнить запрос'
++}
++
++export function DashboardPage() {
++  const navigate = useNavigate()
++  const tasks = useTasks('all')
++  const metrics = useMetrics()
++  const move = useTransitionTask()
++  const removeTask = useDeleteTask()
++  const [dragging, setDragging] = useState<Task | null>(null)
++
++  const rows = tasks.data ?? []
++
++  return (
++    <AppShell wide>
++      <main>
++        <h1>Доска</h1>
++        <p className="lede">Перетащите карточку в следующую колонку: Backlog → InProgress → Done.</p>
++        <section className="stats">
++          <article className="stat">
++            <span className="field__label">Cycle Time</span>
++            <strong>{metrics.isSuccess ? formatDuration(metrics.data.CycleTime) : '—'}</strong>
++          </article>
++          <article className="stat">
++            <span className="field__label">Lead Time</span>
++            <strong>{metrics.isSuccess ? formatDuration(metrics.data.LeadTime) : '—'}</strong>
++          </article>
++          <article className="stat">
++            <span className="field__label">Throughput</span>
++            <strong>{metrics.isSuccess ? metrics.data.Throughput : '—'}</strong>
++          </article>
++        </section>
++        {tasks.isPending ? <p className="muted">Загрузка…</p> : null}
++        {tasks.error ? <p className="error">{errorText(tasks.error)}</p> : null}
++        {move.error ? <p className="error">{errorText(move.error)}</p> : null}
++        <div className="board">
++          {columns.map((column) => {
++            const columnTasks = rows.filter((task) => task.State === column.state)
++            const accepts = dragging !== null && canMove(dragging.State, column.state)
++            return (
++              <section
++                key={column.state}
++                className={accepts ? 'column column--active' : 'column'}
++                onDragOver={(event) => {
++                  if (!accepts) return
++                  event.preventDefault()
++                }}
++                onDrop={(event) => {
++                  event.preventDefault()
++                  const id = Number(event.dataTransfer.getData('text/plain'))
++                  const task = rows.find((item) => item.ID === id)
++                  setDragging(null)
++                  if (!task || !canMove(task.State, column.state)) return
++                  move.mutate(task.ID)
++                }}
++              >
++                <h2>
++                  {column.title} <span className="muted">{columnTasks.length}</span>
++                </h2>
++                {columnTasks.length === 0 ? <p className="empty">Пусто</p> : null}
++                <div className="stack stack--sm">
++                  {columnTasks.map((task) => (
++                    <TaskCard
++                      key={task.ID}
++                      task={task}
++                      priority={readPriority(task.ID)}
++                      draggable={task.State !== TaskState.Done}
++                      onDragStart={() => setDragging(task)}
++                      onDragEnd={() => setDragging(null)}
++                      onEdit={() => navigate(`/list?edit=${task.ID}`)}
++                      onDelete={() => {
++                        if (!window.confirm(`Удалить «${task.Title}»?`)) return
++                        removeTask.mutate(task.ID)
++                      }}
++                    />
++                  ))}
++                </div>
++              </section>
++            )
++          })}
++        </div>
++      </main>
++    </AppShell>
++  )
++}
+diff --git a/frontend/src/pages/LoginPage.tsx b/frontend/src/pages/LoginPage.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/pages/LoginPage.tsx
+@@ -0,0 +1,62 @@
++import { useState } from 'react'
++import { Navigate } from 'react-router'
++import { authConfigured } from '../auth/credentials.ts'
++import { useAuth } from '../auth/useAuth.ts'
++import { Button } from '../components/ui/Button.tsx'
++import { Card } from '../components/ui/Card.tsx'
++import { Stack } from '../components/ui/Stack.tsx'
++import { TextField } from '../components/ui/TextField.tsx'
++import { ThemeToggle } from '../components/ui/ThemeToggle.tsx'
++
++export function LoginPage() {
++  const { token, login } = useAuth()
++  const [loginName, setLoginName] = useState('')
++  const [password, setPassword] = useState('')
++  const [error, setError] = useState('')
++
++  if (token) return <Navigate to="/" replace />
++
++  return (
++    <div className="shell">
++      <header className="topbar">
++        <span className="brand">FlowTasks</span>
++        <ThemeToggle />
++      </header>
++      <main>
++        <Card title="Вход">
++          <form
++            onSubmit={(event) => {
++              event.preventDefault()
++              if (!authConfigured()) {
++                setError('Логин и пароль не заданы в окружении')
++                return
++              }
++              const ok = login(loginName.trim(), password)
++              if (!ok) setError('Неверный логин или пароль')
++            }}
++          >
++            <Stack>
++              <TextField
++                label="Логин"
++                name="login"
++                autoComplete="username"
++                value={loginName}
++                onChange={(event) => setLoginName(event.target.value)}
++              />
++              <TextField
++                label="Пароль"
++                name="password"
++                type="password"
++                autoComplete="current-password"
++                value={password}
++                onChange={(event) => setPassword(event.target.value)}
++              />
++              {error ? <p className="error">{error}</p> : null}
++              <Button type="submit">Войти</Button>
++            </Stack>
++          </form>
++        </Card>
++      </main>
++    </div>
++  )
++}
+diff --git a/frontend/src/pages/TasksPage.tsx b/frontend/src/pages/TasksPage.tsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/pages/TasksPage.tsx
+@@ -0,0 +1,93 @@
++import { useMemo, useState } from 'react'
++import { useSearchParams } from 'react-router'
++import { ApiError } from '../api/http.ts'
++import { useCreateTask, useDeleteTask, useTasks, useUpdateTask, type StatusFilter } from '../api/queries.ts'
++import { AppShell } from '../components/layout/AppShell.tsx'
++import { Card } from '../components/ui/Card.tsx'
++import { Stack } from '../components/ui/Stack.tsx'
++import { TaskFilters, type PriorityFilter } from '../components/tasks/TaskFilters.tsx'
++import { TaskForm } from '../components/tasks/TaskForm.tsx'
++import { TaskList } from '../components/tasks/TaskList.tsx'
++import { readPriority } from '../priority/storage.ts'
++import type { Task } from '../types/task.ts'
++
++function errorText(error: unknown): string {
++  if (error instanceof ApiError) return error.message
++  return 'Не удалось выполнить запрос'
++}
++
++export function TasksPage() {
++  const [params, setParams] = useSearchParams()
++  const [status, setStatus] = useState<StatusFilter>('all')
++  const [priority, setPriority] = useState<PriorityFilter>('all')
++  const tasks = useTasks(status)
++  const createTask = useCreateTask()
++  const updateTask = useUpdateTask()
++  const removeTask = useDeleteTask()
++
++  const editId = Number(params.get('edit'))
++  const editing = tasks.data?.find((task) => task.ID === editId)
++
++  const visible = useMemo(() => {
++    const rows = tasks.data ?? []
++    if (priority === 'all') return rows
++    return rows.filter((task) => readPriority(task.ID) === priority)
++  }, [tasks.data, priority])
++
++  const closeEdit = () => {
++    const next = new URLSearchParams(params)
++    next.delete('edit')
++    setParams(next)
++  }
++
++  const remove = (task: Task) => {
++    if (!window.confirm(`Удалить «${task.Title}»?`)) return
++    removeTask.mutate(task.ID, { onSuccess: () => editId === task.ID && closeEdit() })
++  }
++
++  const failure = tasks.error ?? createTask.error ?? updateTask.error ?? removeTask.error
++
++  return (
++    <AppShell>
++      <main>
++        <h1>Список</h1>
++        <p className="lede">Создание, правка текста и удаление. Статус берётся из API, приоритет хранится в браузере.</p>
++        <Stack>
++          <TaskFilters status={status} priority={priority} onStatus={setStatus} onPriority={setPriority} />
++          <Card title={editing ? 'Редактирование' : 'Новая задача'}>
++            <TaskForm
++              key={editing ? editing.ID : 'new'}
++              initial={
++                editing
++                  ? {
++                      title: editing.Title,
++                      description: editing.Description,
++                      priority: readPriority(editing.ID),
++                    }
++                  : undefined
++              }
++              submitLabel={editing ? 'Сохранить' : 'Добавить'}
++              pending={createTask.isPending || updateTask.isPending}
++              onCancel={editing ? closeEdit : undefined}
++              onSubmit={(draft) => {
++                if (editing) {
++                  updateTask.mutate(
++                    { id: editing.ID, ...draft },
++                    { onSuccess: closeEdit },
++                  )
++                  return
++                }
++                createTask.mutate(draft)
++              }}
++            />
++          </Card>
++          {tasks.isPending ? <p className="muted">Загрузка…</p> : null}
++          {failure ? <p className="error">{errorText(failure)}</p> : null}
++          {tasks.isSuccess ? (
++            <TaskList tasks={visible} priorityOf={readPriority} onEdit={(task) => setParams({ edit: String(task.ID) })} onDelete={remove} />
++          ) : null}
++        </Stack>
++      </main>
++    </AppShell>
++  )
++}
+diff --git a/frontend/src/priority/storage.ts b/frontend/src/priority/storage.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/priority/storage.ts
+@@ -0,0 +1,41 @@
++import { Priority, isPriority, type Priority as PriorityValue } from '../types/priority.ts'
++
++const storageKey = 'flowtasks-priority'
++
++type Store = Record<string, PriorityValue>
++
++function readStore(): Store {
++  const raw = localStorage.getItem(storageKey)
++  if (!raw) return {}
++  try {
++    const parsed: unknown = JSON.parse(raw)
++    if (typeof parsed !== 'object' || parsed === null) return {}
++    const store: Store = {}
++    for (const [id, priority] of Object.entries(parsed)) {
++      if (typeof priority === 'string' && isPriority(priority)) store[id] = priority
++    }
++    return store
++  } catch {
++    return {}
++  }
++}
++
++function writeStore(store: Store): void {
++  localStorage.setItem(storageKey, JSON.stringify(store))
++}
++
++export function readPriority(taskId: number): PriorityValue {
++  return readStore()[String(taskId)] ?? Priority.Normal
++}
++
++export function writePriority(taskId: number, priority: PriorityValue): void {
++  const store = readStore()
++  store[String(taskId)] = priority
++  writeStore(store)
++}
++
++export function clearPriority(taskId: number): void {
++  const store = readStore()
++  delete store[String(taskId)]
++  writeStore(store)
++}
+diff --git a/frontend/src/tasks/flow.ts b/frontend/src/tasks/flow.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/tasks/flow.ts
+@@ -0,0 +1,16 @@
++import { TaskState, type TaskState as TaskStateValue } from '../types/task.ts'
++
++export function canMove(from: TaskStateValue, to: TaskStateValue): boolean {
++  return (
++    (from === TaskState.Backlog && to === TaskState.InProgress) ||
++    (from === TaskState.InProgress && to === TaskState.Done)
++  )
++}
++
++export function formatDuration(seconds: number): string {
++  if (!Number.isFinite(seconds) || seconds <= 0) return '0 с'
++  if (seconds < 60) return `${Math.round(seconds)} с`
++  const minutes = seconds / 60
++  if (minutes < 60) return `${minutes.toFixed(1)} мин`
++  return `${(minutes / 60).toFixed(1)} ч`
++}
+diff --git a/frontend/src/types/priority.ts b/frontend/src/types/priority.ts
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/types/priority.ts
+@@ -0,0 +1,19 @@
++export const Priority = {
++  Low: 'low',
++  Normal: 'normal',
++  High: 'high',
++} as const
++
++export type Priority = (typeof Priority)[keyof typeof Priority]
++
++export const priorityLabels: Record<Priority, string> = {
++  low: 'Низкий',
++  normal: 'Обычный',
++  high: 'Высокий',
++}
++
++const values = new Set<string>(Object.values(Priority))
++
++export function isPriority(value: string): value is Priority {
++  return values.has(value)
++}
