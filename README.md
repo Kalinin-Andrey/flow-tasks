@@ -27,15 +27,15 @@ npm run build
 
 Доска со статистикой и колонками:
 
-![Доска](docs/board.png)
+![Доска](frontend/docs/board.png)
 
 Список с формой и фильтрами:
 
-![Список](docs/list.png)
+![Список](frontend/docs/list.png)
 
 Статус сервиса:
 
-![Статус](docs/health.png)
+![Статус](frontend/docs/health.png)
 
 ## Документы
 
